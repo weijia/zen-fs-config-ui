@@ -163,6 +163,7 @@ export async function addAppDataGroupBackend(
   type: string,
   options: Record<string, unknown>,
   description?: string,
+  credential?: { accountBackendId?: string; credentialMode?: 'inline' | 'config' },
 ): Promise<void> {
   const groups = await repo.listAppDataGroups();
   const dg = groups.find((g) => g.id === groupId);
@@ -170,7 +171,15 @@ export async function addAppDataGroupBackend(
   if (dg.backends.some((b) => b.id === backendId)) {
     throw new Error(`Backend "${backendId}" already exists in data group "${groupId}"`);
   }
-  const next = [...dg.backends, { id: backendId, type, options, description, createdAt: Date.now() }];
+  const next = [...dg.backends, {
+    id: backendId,
+    type,
+    options,
+    description,
+    createdAt: Date.now(),
+    ...(credential?.accountBackendId ? { accountBackendId: credential.accountBackendId } : {}),
+    ...(credential?.credentialMode ? { credentialMode: credential.credentialMode } : {}),
+  }];
   await (repo as RepoWithAppDataGroups).updateAppDataGroupDescriptor(groupId, next);
 }
 
@@ -273,8 +282,17 @@ export async function replaceDataGroupBackend(
   type: string,
   options: Record<string, unknown>,
   description?: string,
+  credential?: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config' },
 ): Promise<AppDataGroup> {
-  return repo.replaceAppDataGroupBackend(groupId, backendId, type, options, description);
+  // 旧核心没有 credential 参数：多传一个会被忽略，行为退回 inline。
+  return (repo as any).replaceAppDataGroupBackend(
+    groupId,
+    backendId,
+    type,
+    options,
+    description,
+    credential,
+  ) as Promise<AppDataGroup>;
 }
 
 // ── Legacy `app-data` group migration ────────────────────────────────

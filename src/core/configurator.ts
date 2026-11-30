@@ -328,6 +328,8 @@ export class SyncGroupConfiguratorCore {
   private syncEventGroups = new WeakSet<object>();
 
   private configBackends: BackendDescriptor[] = [];
+  /** 配置同步组里可当账号来源的后端（listAccountBackends 结果，供表单下拉）。 */
+  private accountBackends: { id: string; label: string }[] = [];
   private dataGroups: AppDataGroupDescriptor[] = [];
   private dataBackends: BackendDescriptor[] = [];
   /** Display name of the config-sync group (null → default title). */
@@ -882,6 +884,15 @@ export class SyncGroupConfiguratorCore {
       this.configBackends = [];
     }
     try {
+      const accounts = await this.repo.listAccountBackends();
+      this.accountBackends = accounts.map((b) => ({
+        id: b.id,
+        label: `${b.type} · ${b.id}${b.description ? ` · ${b.description}` : ''}`,
+      }));
+    } catch {
+      this.accountBackends = [];
+    }
+    try {
       const descriptor = await getConfigGroupDescriptor(this.repo);
       this.configGroupName = descriptor?.name?.trim() || null;
     } catch {
@@ -1014,7 +1025,16 @@ export class SyncGroupConfiguratorCore {
       container: this.formContainer,
       mode: 'inline',
       title: formTitle,
+      allowAccountReuse: isDataGroup || isGroupBackend,
+      allowAccountReference: isDataGroup || isGroupBackend,
+      accountBackends: this.accountBackends,
       onSubmit: async (result) => {
+        const credential = result.accountBackendId
+          ? {
+              accountBackendId: result.accountBackendId,
+              ...(result.credentialMode ? { credentialMode: result.credentialMode } : {}),
+            }
+          : {};
         if (isDataGroup) {
           if (!this.repo) return;
           const created = await this.repo.createAppDataGroup(result.id, [{
@@ -1022,6 +1042,7 @@ export class SyncGroupConfiguratorCore {
             type: result.type,
             options: result.options,
             description: result.description,
+            ...credential,
           }], { allowSharedRoot: true });
           this.groupInstances.set(created.groupId, created);
           this.subscribeSyncEvents(created);
@@ -1034,9 +1055,23 @@ export class SyncGroupConfiguratorCore {
           // the descriptor when the group is not instantiated in this session.
           const live = this.groupInstances.get(this.formTargetDataGroup);
           if (live) {
-            await live.addBackend(result.id, result.type, result.options, result.description);
+            await (live as any).addBackend(
+              result.id,
+              result.type,
+              result.options,
+              result.description,
+              credential,
+            );
           } else {
-            await addAppDataGroupBackend(this.repo, this.formTargetDataGroup, result.id, result.type, result.options, result.description);
+            await addAppDataGroupBackend(
+              this.repo,
+              this.formTargetDataGroup,
+              result.id,
+              result.type,
+              result.options,
+              result.description,
+              credential,
+            );
           }
           await this.loadDataGroups();
           this.emit('backend-added', { backendId: result.id, type: result.type, groupType: 'data-sync' });
@@ -1283,25 +1318,59 @@ export class SyncGroupConfiguratorCore {
   ): void {
     const oldOptions = backend.options ?? {};
     const oldDescription = backend.description;
+    const isData = kind === 'data';
+    const oldCredential = backend as {
+      accountBackendId?: string;
+      credentialMode?: 'inline' | 'config';
+    };
     openBackendForm({
       metadataList: this.metadata,
       defaultType: backend.type,
+      allowAccountReuse: isData,
+      allowAccountReference: isData,
+      accountBackends: isData ? this.accountBackends : undefined,
       initial: {
         id: backend.id,
         type: backend.type,
         options: oldOptions,
         description: oldDescription,
+        ...(isData && oldCredential.accountBackendId
+          ? { accountBackendId: oldCredential.accountBackendId }
+          : {}),
+        ...(isData && oldCredential.credentialMode
+          ? { credentialMode: oldCredential.credentialMode }
+          : {}),
       },
       notice:
         '修改参数等于换一个远端目标：旧同步对会拆掉并重建；旧远端已有数据不会自动迁移到新目标；'
         + '保存后会立即对新目标做一次初始同步。后端 id 保持不变。'
         + '敏感字段默认脱敏（只显示后 4 位），直接输入可覆盖，留空表示保持原值。'
-        + '若新参数与已有后端指向同一远端（类型+参数完全相同），保存会被拒绝并提示重复的后端 id。',
+        + '若新参数与已有后端指向同一远端（类型+参数完全相同），保存会被拒绝并提示重复的后端 id。'
+        + (isData ? '选择「连接时引用账号」后，本后端不再保存 token/owner，改为每次连接时从配置同步组读取。' : ''),
       confirm: { label: '我已知晓：改参数会重建同步对，旧远端数据不会自动迁移' },
       submitLabel: '确认修改并重建同步对',
       onSubmit: async (result) => {
         // Blank secret fields are omitted by the form, so merging keeps them.
-        const merged = { ...oldOptions, ...result.options };
+        const merged: Record<string, unknown> = { ...oldOptions, ...result.options };
+        let credential: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config' } | undefined;
+        if (result.accountBackendId) {
+          credential = {
+            accountBackendId: result.accountBackendId,
+            credentialMode: result.credentialMode === 'config' ? 'config' : 'inline',
+          };
+          if (result.credentialMode === 'config') {
+            // 引用模式：账号字段不留在描述符里（与核心的剥离规则一致，
+            // 也让旧版核心（只会 merge、不会剥离）不把凭据写回磁盘）。
+            const accountFields = getBackendMetadataList()
+              .find((m) => m.type === backend.type)?.accountFields ?? [];
+            for (const field of accountFields) delete merged[field];
+          }
+        } else if (isData && oldCredential.credentialMode === 'config') {
+          // 清掉引用 = 转回 inline：必须自己填账号字段，否则连接会失败。
+          credential = { accountBackendId: null, credentialMode: 'inline' };
+        }
+        delete merged.accountBackendId;
+        delete merged.credentialMode;
         const description = result.description || oldDescription;
         await this.handleSaveBackendParams(
           kind,
@@ -1310,6 +1379,7 @@ export class SyncGroupConfiguratorCore {
           backend.type,
           merged,
           description,
+          credential,
         );
       },
       onCancel: () => { /* nothing to undo — cancel leaves everything as-is */ },
@@ -1323,6 +1393,7 @@ export class SyncGroupConfiguratorCore {
     type: string,
     options: Record<string, unknown>,
     description?: string,
+    credential?: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config' },
   ): Promise<void> {
     if (!this.repo) throw new Error('配置仓库未连接');
     if (kind === 'data' && !groupId) throw new Error('缺少数据组 id');
@@ -1338,6 +1409,7 @@ export class SyncGroupConfiguratorCore {
           type,
           options,
           description,
+          credential,
         );
         this.groupInstances.set(groupId!, updated);
         if (this.dataGroup && this.dataGroup.groupId === groupId) {

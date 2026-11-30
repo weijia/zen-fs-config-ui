@@ -34,6 +34,13 @@ export interface BackendFormResult {
   type: string;
   options: Record<string, unknown>;
   description: string;
+  /** 选中的配置同步组账号后端（数据组后端专用）。 */
+  accountBackendId?: string;
+  /**
+   * 凭证来源：`'config'` 表示连接时从配置同步组现取账号、自身不落盘凭据；
+   * 缺省 `'inline'`（账号随 options 一起提交）。
+   */
+  credentialMode?: 'inline' | 'config';
 }
 
 interface BackendFormOptions {
@@ -42,12 +49,24 @@ interface BackendFormOptions {
   title?: string;
   allowAccountReuse?: boolean;
   accountBackends?: { id: string; label: string }[];
+  /**
+   * 允许「引用账号」模式（credentialMode=config）：勾选后提交的 options 不含
+   * 账号字段，由核心在连接时从配置同步组现取。
+   */
+  allowAccountReference?: boolean;
   /** Render mode: 'modal' (default) or 'inline'. */
   mode?: 'modal' | 'inline';
   /** Required when mode === 'inline'. The form is rendered into this element. */
   container?: HTMLElement;
   /** Pre-fill and lock id/type when editing an existing backend. */
-  initial?: { id: string; type: string; options: Record<string, unknown>; description?: string };
+  initial?: {
+    id: string;
+    type: string;
+    options: Record<string, unknown>;
+    description?: string;
+    accountBackendId?: string;
+    credentialMode?: 'inline' | 'config';
+  };
   /** Explanatory block (e.g. changing parameters switches the remote target). */
   notice?: string;
   /** Require an explicit checkbox before submitting (destructive edits). */
@@ -89,7 +108,9 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
     id: editing?.id ?? '',
     description: editing?.description ?? '',
     options: {} as Record<string, string>,
-    accountBackendId: '' as string,
+    accountBackendId: editing?.accountBackendId ?? '',
+    /** 引用模式：在有 accountBackendId 时决定是否只保存位置字段。 */
+    referenceEnabled: (editing?.credentialMode ?? '') === 'config',
     importStr: '',
     importError: '',
     submitError: '',
@@ -212,7 +233,10 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
     // ── Dynamic fields ─────────────────────────────────────────────────
     if (meta) {
       const accountFields = new Set(meta.accountFields ?? []);
-      const hasAccountReuse = !editing && opts.allowAccountReuse && accountFields.size > 0 && (opts.accountBackends?.length ?? 0) > 0;
+      const hasAccountReuse = opts.allowAccountReuse
+        && accountFields.size > 0
+        && (opts.accountBackends?.length ?? 0) > 0;
+      const referenceAllowed = !!(hasAccountReuse && opts.allowAccountReference);
 
       if (hasAccountReuse) {
         const accGroup = el('div', { className: 'zfui-form-group' });
@@ -220,10 +244,35 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
         const accSelect = el('select', { className: 'zfui-form-select' });
         accSelect.appendChild(el('option', { value: '' }, '— 不使用，手动填写 —'));
         for (const ab of opts.accountBackends ?? []) {
-          accSelect.appendChild(el('option', { value: ab.id }, ab.label));
+          const opt = el('option', { value: ab.id }, ab.label);
+          if (state.accountBackendId === ab.id) opt.setAttribute('selected', '');
+          accSelect.appendChild(opt);
         }
-        on(accSelect, 'change', () => { state.accountBackendId = accSelect.value; render(); });
+        on(accSelect, 'change', () => {
+          state.accountBackendId = accSelect.value;
+          state.referenceEnabled = referenceAllowed && !!accSelect.value;
+          render();
+        });
         accGroup.appendChild(accSelect);
+
+        if (state.accountBackendId && referenceAllowed) {
+          const refLabel = el('label', { className: 'zfui-confirm-label' });
+          const refBox = el('input', { type: 'checkbox' }) as HTMLInputElement;
+          refBox.checked = state.referenceEnabled;
+          on(refBox, 'change', () => { state.referenceEnabled = refBox.checked; render(); });
+          refLabel.appendChild(refBox);
+          refLabel.appendChild(el('span', {}, '连接时引用账号（不保存凭据）'));
+          accGroup.appendChild(refLabel);
+          accGroup.appendChild(el(
+            'div',
+            { className: 'zfui-form-hint' },
+            state.referenceEnabled
+              ? '账号字段只在连接时从配置同步组读取，本后端描述符里不会保存 token/owner。'
+              : '旧模式：创建时把账号字段抄一份到本后端描述符里。',
+          ));
+        } else if (state.accountBackendId) {
+          accGroup.appendChild(el('div', { className: 'zfui-form-hint' }, '创建时会补齐账号字段（一次性复制）。'));
+        }
         root.appendChild(accGroup);
       }
 
@@ -310,14 +359,23 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
       }
       if (!state.id.trim()) { state.submitError = '请填写后端 ID'; render(); return; }
       if (!state.type) { state.submitError = '请选择后端类型'; render(); return; }
+      if (state.referenceEnabled && !state.accountBackendId) {
+        state.submitError = '引用账号模式必须选择一个配置同步组账号';
+        render();
+        return;
+      }
       submitBtn.setAttribute('disabled', 'true');
       submitBtn.textContent = editing ? '保存中...' : '连接中...';
+      const accountBackendId = state.accountBackendId.trim();
+      const credentialMode = accountBackendId && state.referenceEnabled ? 'config' as const : undefined;
       try {
         await onSubmit({
           id: state.id.trim(),
           type: state.type,
           options: { ...state.options },
           description: state.description.trim(),
+          ...(accountBackendId ? { accountBackendId } : {}),
+          ...(credentialMode ? { credentialMode } : {}),
         });
         close();
       } catch (err) {
