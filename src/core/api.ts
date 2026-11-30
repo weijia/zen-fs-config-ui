@@ -185,6 +185,57 @@ export async function addAppDataGroupBackend(
 }
 
 /**
+ * 引用模式（credentialMode=config）后端的账号生命周期入口。
+ *
+ * 旧核心没有这些方法：调用方必须先判断 `typeof repo.xxx === 'function'`，
+ * 缺失时退回「改参数重建」的旧路径，不要假设它们一定存在。
+ */
+export function repoSupportsCredentialLifecycle(repo: IConfigRepo): boolean {
+  const r = repo as unknown as Record<string, unknown>;
+  return typeof r.refreshAppDataGroupCredentials === 'function'
+    && typeof r.convertAppDataGroupCredentialMode === 'function'
+    && typeof r.getAppDataGroupCredentialStaleness === 'function';
+}
+
+/** 检查哪些后端还连着「过期的账号」。空数组 = 全部最新。 */
+export async function getAppDataGroupCredentialStaleness(
+  repo: IConfigRepo,
+  groupId: string,
+): Promise<Array<{ backendId: string; accountBackendId?: string; reason: string }>> {
+  const fn = (repo as any).getAppDataGroupCredentialStaleness;
+  if (typeof fn !== 'function') return [];
+  return fn.call(repo, groupId);
+}
+
+/** 用配置组里的最新账号重建引用后端的同步对。 */
+export async function refreshDataGroupCredentials(
+  repo: IConfigRepo,
+  groupId: string,
+  backendIds?: string[],
+): Promise<string[]> {
+  const fn = (repo as any).refreshAppDataGroupCredentials;
+  if (typeof fn !== 'function') {
+    throw new Error('当前核心版本不支持刷新引用账号（需要 zen-fs-config ≥ 0.11）');
+  }
+  const res = await fn.call(repo, groupId, backendIds);
+  return (res?.refreshed ?? []) as string[];
+}
+
+/** 批量转换一个数据组后端的凭证来源。 */
+export async function convertDataGroupCredentialMode(
+  repo: IConfigRepo,
+  groupId: string,
+  target: 'config' | 'inline',
+  options: { accountBackendIdByType?: Record<string, string>; backendIds?: string[] } = {},
+): Promise<{ converted: string[]; skipped: Array<{ backendId: string; reason: string }> }> {
+  const fn = (repo as any).convertAppDataGroupCredentialMode;
+  if (typeof fn !== 'function') {
+    throw new Error('当前核心版本不支持批量转换凭证来源（需要 zen-fs-config ≥ 0.11）');
+  }
+  return fn.call(repo, groupId, target, options);
+}
+
+/**
  * Remove a backend from a data-sync group at the descriptor level.
  *
  * This does NOT re-instantiate the group or its backends. Deleting via
