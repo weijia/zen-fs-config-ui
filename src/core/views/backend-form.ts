@@ -41,6 +41,8 @@ export interface BackendFormResult {
    * 缺省 `'inline'`（账号随 options 一起提交）。
    */
   credentialMode?: 'inline' | 'config';
+  /** 数据流方向：`'ro'` = 只读镜像（仅拉取，不推送）。 */
+  accessMode?: 'rw' | 'ro';
 }
 
 interface BackendFormOptions {
@@ -54,6 +56,11 @@ interface BackendFormOptions {
    * 账号字段，由核心在连接时从配置同步组现取。
    */
   allowAccountReference?: boolean;
+  /**
+   * 允许「只读镜像」模式（accessMode=ro）：该后端只拉取、不推送。
+   * 仅在数据组上下文提供；类型是否支持由 metadata.accessModes 决定。
+   */
+  allowReadOnlyMirror?: boolean;
   /** Render mode: 'modal' (default) or 'inline'. */
   mode?: 'modal' | 'inline';
   /** Required when mode === 'inline'. The form is rendered into this element. */
@@ -66,6 +73,7 @@ interface BackendFormOptions {
     description?: string;
     accountBackendId?: string;
     credentialMode?: 'inline' | 'config';
+    accessMode?: 'rw' | 'ro';
   };
   /** Explanatory block (e.g. changing parameters switches the remote target). */
   notice?: string;
@@ -111,6 +119,7 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
     accountBackendId: editing?.accountBackendId ?? '',
     /** 引用模式：在有 accountBackendId 时决定是否只保存位置字段。 */
     referenceEnabled: (editing?.credentialMode ?? '') === 'config',
+    readOnly: editing?.accessMode === 'ro',
     importStr: '',
     importError: '',
     submitError: '',
@@ -201,6 +210,9 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
     }
     on(typeSelect, 'change', () => {
       state.type = typeSelect.value;
+      state.accountBackendId = '';
+      state.referenceEnabled = false;
+      state.readOnly = false;
       const newMeta = metadataList.find((m) => m.type === state.type);
       if (newMeta) {
         state.options = { ...newMeta.defaultOptions };
@@ -274,6 +286,29 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
           accGroup.appendChild(el('div', { className: 'zfui-form-hint' }, '创建时会补齐账号字段（一次性复制）。'));
         }
         root.appendChild(accGroup);
+      }
+
+      // 旧版核心的 metadata 不带 accessModes；RemoteStorage 的只读能力是稳定的
+      // 已知事实，作为旧核心下的回退判断。
+      const supportsReadOnly = ((meta as any).accessModes
+        ?? (meta.type === 'RemoteStorage' ? ['rw', 'ro'] : [])).includes('ro');
+      if (!!opts.allowReadOnlyMirror && supportsReadOnly) {
+        const roGroup = el('div', { className: 'zfui-form-group' });
+        const roLabel = el('label', { className: 'zfui-confirm-label' });
+        const roBox = el('input', { type: 'checkbox' }) as HTMLInputElement;
+        roBox.checked = state.readOnly;
+        on(roBox, 'change', () => { state.readOnly = roBox.checked; render(); });
+        roLabel.appendChild(roBox);
+        roLabel.appendChild(el('span', {}, '只读镜像（只拉取，不推送）'));
+        roGroup.appendChild(roLabel);
+        roGroup.appendChild(el(
+          'div',
+          { className: 'zfui-form-hint' },
+          state.readOnly
+            ? '远端必须已存在本组 .meta/group.json；本地写入不会上传，本地多出的文件也不会被删除。'
+            : '双向同步：本地写入会推送到该后端。',
+        ));
+        root.appendChild(roGroup);
       }
 
       for (const field of meta.fields) {
@@ -376,6 +411,7 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
           description: state.description.trim(),
           ...(accountBackendId ? { accountBackendId } : {}),
           ...(credentialMode ? { credentialMode } : {}),
+          ...(state.readOnly ? { accessMode: 'ro' as const } : {}),
         });
         close();
       } catch (err) {

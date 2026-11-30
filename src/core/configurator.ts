@@ -1027,14 +1027,18 @@ export class SyncGroupConfiguratorCore {
       title: formTitle,
       allowAccountReuse: isDataGroup || isGroupBackend,
       allowAccountReference: isDataGroup || isGroupBackend,
+      allowReadOnlyMirror: isDataGroup || isGroupBackend,
       accountBackends: this.accountBackends,
       onSubmit: async (result) => {
         const credential = result.accountBackendId
           ? {
               accountBackendId: result.accountBackendId,
               ...(result.credentialMode ? { credentialMode: result.credentialMode } : {}),
+              ...(result.accessMode === 'ro' ? { accessMode: 'ro' as const } : {}),
             }
-          : {};
+          : result.accessMode === 'ro'
+            ? { accessMode: 'ro' as const }
+            : {};
         if (isDataGroup) {
           if (!this.repo) return;
           const created = await this.repo.createAppDataGroup(result.id, [{
@@ -1322,12 +1326,14 @@ export class SyncGroupConfiguratorCore {
     const oldCredential = backend as {
       accountBackendId?: string;
       credentialMode?: 'inline' | 'config';
+      accessMode?: 'rw' | 'ro';
     };
     openBackendForm({
       metadataList: this.metadata,
       defaultType: backend.type,
       allowAccountReuse: isData,
       allowAccountReference: isData,
+      allowReadOnlyMirror: isData,
       accountBackends: isData ? this.accountBackends : undefined,
       initial: {
         id: backend.id,
@@ -1339,6 +1345,9 @@ export class SyncGroupConfiguratorCore {
           : {}),
         ...(isData && oldCredential.credentialMode
           ? { credentialMode: oldCredential.credentialMode }
+          : {}),
+        ...(isData && oldCredential.accessMode === 'ro'
+          ? { accessMode: 'ro' as const }
           : {}),
       },
       notice:
@@ -1352,7 +1361,11 @@ export class SyncGroupConfiguratorCore {
       onSubmit: async (result) => {
         // Blank secret fields are omitted by the form, so merging keeps them.
         const merged: Record<string, unknown> = { ...oldOptions, ...result.options };
-        let credential: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config' } | undefined;
+        let credential: {
+          accountBackendId?: string | null;
+          credentialMode?: 'inline' | 'config';
+          accessMode?: 'rw' | 'ro';
+        } | undefined;
         if (result.accountBackendId) {
           credential = {
             accountBackendId: result.accountBackendId,
@@ -1369,8 +1382,15 @@ export class SyncGroupConfiguratorCore {
           // 清掉引用 = 转回 inline：必须自己填账号字段，否则连接会失败。
           credential = { accountBackendId: null, credentialMode: 'inline' };
         }
+        if (result.accessMode === 'ro') {
+          credential = { ...(credential ?? {}), accessMode: 'ro' };
+        } else if (isData && oldCredential.accessMode === 'ro') {
+          // 取消只读 = 恢复双向；显式传 rw 让核心删除该字段。
+          credential = { ...(credential ?? {}), accessMode: 'rw' };
+        }
         delete merged.accountBackendId;
         delete merged.credentialMode;
+        delete merged.accessMode;
         const description = result.description || oldDescription;
         await this.handleSaveBackendParams(
           kind,

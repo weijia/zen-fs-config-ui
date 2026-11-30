@@ -163,7 +163,7 @@ export async function addAppDataGroupBackend(
   type: string,
   options: Record<string, unknown>,
   description?: string,
-  credential?: { accountBackendId?: string; credentialMode?: 'inline' | 'config' },
+  credential?: { accountBackendId?: string; credentialMode?: 'inline' | 'config'; accessMode?: 'rw' | 'ro' },
 ): Promise<void> {
   const groups = await repo.listAppDataGroups();
   const dg = groups.find((g) => g.id === groupId);
@@ -179,6 +179,7 @@ export async function addAppDataGroupBackend(
     createdAt: Date.now(),
     ...(credential?.accountBackendId ? { accountBackendId: credential.accountBackendId } : {}),
     ...(credential?.credentialMode ? { credentialMode: credential.credentialMode } : {}),
+    ...(credential?.accessMode === 'ro' ? { accessMode: 'ro' as const } : {}),
   }];
   await (repo as RepoWithAppDataGroups).updateAppDataGroupDescriptor(groupId, next);
 }
@@ -282,7 +283,7 @@ export async function replaceDataGroupBackend(
   type: string,
   options: Record<string, unknown>,
   description?: string,
-  credential?: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config' },
+  credential?: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config'; accessMode?: 'rw' | 'ro' },
 ): Promise<AppDataGroup> {
   // 旧核心没有 credential 参数：多传一个会被忽略，行为退回 inline。
   return (repo as any).replaceAppDataGroupBackend(
