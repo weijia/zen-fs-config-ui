@@ -44,6 +44,8 @@ export interface CoreEventMap {
   };
   'backend-added': { backendId: string; type: string; groupType: GroupMode };
   'backend-removed': { backendId: string };
+  /** 某后端在本机的同步被暂停 / 恢复（`paused` 是操作后的目标状态）。 */
+  'backend-paused': { backendId: string; paused: boolean };
   'data-group-created': { groupId: string; dataGroup?: unknown };
   /**
    * 同步对完成/失败（来自 zen-fs-config 的 `onSyncEvent`）。

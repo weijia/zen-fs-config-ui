@@ -127,6 +127,25 @@ export async function removeConfigBackend(repo: IConfigRepo, id: string): Promis
 }
 
 /**
+ * 暂停 / 恢复某个配置组后端在**本机**的同步。
+ *
+ * 暂停只影响这台设备（`.meta/local/paused-backends.json`），不会跟着同步到
+ * 别的设备；恢复时库层会立即做一次全量对账。
+ * 旧版本库没有该方法 → 明确报错，让用户升级，而不是静默无反应。
+ */
+export async function setConfigBackendPaused(
+  repo: IConfigRepo,
+  id: string,
+  paused: boolean,
+): Promise<void> {
+  const handle = repo as unknown as { setBackendPaused?: (id: string, paused: boolean) => Promise<void> };
+  if (typeof handle.setBackendPaused !== 'function') {
+    throw new Error('当前 zen-fs-config 版本不支持暂停同步，请升级依赖后再试');
+  }
+  await handle.setBackendPaused(id, paused);
+}
+
+/**
  * List data-sync groups under a config-sync repo.
  */
 export async function getDataGroups(repo: IConfigRepo): Promise<AppDataGroupDescriptor[]> {
@@ -437,6 +456,21 @@ export async function addDataBackend(
  */
 export async function removeDataBackend(dataGroup: AppDataGroup, id: string): Promise<void> {
   await dataGroup.removeBackend(id);
+}
+
+/**
+ * 暂停 / 恢复某个数据组后端在**本机**的同步（语义同 `setConfigBackendPaused`）。
+ */
+export async function setDataBackendPaused(
+  dataGroup: AppDataGroup,
+  id: string,
+  paused: boolean,
+): Promise<void> {
+  const handle = dataGroup as unknown as { setBackendPaused?: (id: string, paused: boolean) => Promise<void> };
+  if (typeof handle.setBackendPaused !== 'function') {
+    throw new Error('当前 zen-fs-config 版本不支持暂停同步，请升级依赖后再试');
+  }
+  await handle.setBackendPaused(id, paused);
 }
 
 /**

@@ -29,9 +29,12 @@ import {
   getConfigBackends,
   addConfigBackend,
   removeConfigBackend,
+  setConfigBackendPaused,
   getDataGroups,
+  getAppDataGroup,
   addDataBackend,
   removeDataBackend,
+  setDataBackendPaused,
   createDataGroup,
   removeAppDataGroupBackend,
   addAppDataGroupBackend,
@@ -226,6 +229,8 @@ interface GroupCardSpec {
   onAddBackend: () => void;
   onRemoveBackend?: (backendId: string) => void;
   onEditBackend?: (backend: BackendDescriptor) => void;
+  /** 暂停 / 恢复某个后端在**本机**的同步（第二个参数是目标状态）。 */
+  onPauseBackend?: (backendId: string, paused: boolean) => void;
   onRemoveGroup?: () => void;
   /** Config-specific block (e.g. legacy group migration) appended to the card. */
   configExtras?: () => HTMLElement | null;
@@ -1140,6 +1145,53 @@ export class SyncGroupConfiguratorCore {
     }
   }
 
+  /**
+   * 暂停 / 恢复某个后端在**本机**的同步。
+   *
+   * 暂停是本地事实（`.meta/local/paused-backends.json`），恢复时库层会立即做
+   * 一次全量对账，所以这里只需要刷新列表即可看到状态变化。
+   */
+  async handlePauseBackend(id: string, paused: boolean): Promise<void> {
+    try {
+      if (this.mode === 'config-sync' && this.repo) {
+        await setConfigBackendPaused(this.repo, id, paused);
+        await this.loadConfigBackends();
+      } else if (this.mode === 'data-sync' && this.dataGroup) {
+        await setDataBackendPaused(this.dataGroup, id, paused);
+        this.dataBackends = listDataBackends(this.dataGroup);
+      }
+      this.emit('backend-paused', { backendId: id, paused });
+      this.render();
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      this.render();
+    }
+  }
+
+  /** Pause / resume a data-group backend from the config-sync overview. */
+  private async handlePauseDataGroupBackend(
+    groupId: string,
+    backendId: string,
+    paused: boolean,
+  ): Promise<void> {
+    try {
+      if (!this.repo) return;
+      // 暂停要作用在活着的同步对上，所以必须有组实例：本页没加载就现取一个。
+      let live = this.groupInstances.get(groupId);
+      if (!live) {
+        live = await getAppDataGroup(this.repo, groupId);
+        this.groupInstances.set(groupId, live);
+      }
+      await setDataBackendPaused(live, backendId, paused);
+      await this.loadDataGroups();
+      this.render();
+    } catch (err) {
+      console.error('[zenfs-config-ui] pause data-group backend FAILED:', err);
+      this.error = err instanceof Error ? err.message : String(err);
+      this.render();
+    }
+  }
+
   /** Remove a backend from a data-sync group while in config-sync overview. */
   private async handleRemoveDataGroupBackend(groupId: string, backendId: string): Promise<void> {
     try {
@@ -1592,6 +1644,7 @@ export class SyncGroupConfiguratorCore {
       onAddBackend: () => { void this.handleAddBackend(); },
       onRemoveBackend: (id) => { void this.handleRemoveBackend(id); },
       onEditBackend: (b) => this.openBackendParamEditor('config', null, b),
+      onPauseBackend: (id, paused) => { void this.handlePauseBackend(id, paused); },
       configExtras: () => this.buildLegacyAppDataNotice(),
     }));
 
@@ -1628,6 +1681,7 @@ export class SyncGroupConfiguratorCore {
         },
         onRemoveBackend: (id) => { void this.handleRemoveDataGroupBackend(dg.id, id); },
         onEditBackend: (b) => this.openBackendParamEditor('data', dg.id, b),
+        onPauseBackend: (id, paused) => { void this.handlePauseDataGroupBackend(dg.id, id, paused); },
         onRemoveGroup: () => { void this.handleRemoveDataGroup(dg.id); },
       }));
     }
@@ -1672,6 +1726,7 @@ export class SyncGroupConfiguratorCore {
       onAddBackend: () => { void this.handleAddBackend(); },
       onRemoveBackend: (id) => { void this.handleRemoveBackend(id); },
       onEditBackend: (b) => this.openBackendParamEditor('data', group?.groupId ?? 'default', b),
+      onPauseBackend: (id, paused) => { void this.handlePauseBackend(id, paused); },
     }));
     section.appendChild(list);
     section.appendChild(this.buildLocalResetBlock());
@@ -1752,6 +1807,8 @@ export class SyncGroupConfiguratorCore {
           spec.onRemoveBackend ? () => spec.onRemoveBackend!(b.id) : undefined,
           states?.get(b.id)?.error,
           spec.onEditBackend ? () => spec.onEditBackend!(b) : undefined,
+          b.paused === true,
+          spec.onPauseBackend ? (next) => spec.onPauseBackend!(b.id, next) : undefined,
         ));
       }
     }
@@ -2349,29 +2406,43 @@ export class SyncGroupConfiguratorCore {
     onRemove?: (id: string) => void,
     syncError?: { message: string; timestamp: number },
     onEdit?: () => void,
+    paused = false,
+    onPause?: (paused: boolean) => void,
   ): HTMLElement {
     const meta = this.metadata.find(m => m.type === type);
     const label = meta ? `${meta.icon} ${meta.label}` : type;
 
+    // 暂停中的后端不该显示成「错误」：它没在同步，但也没坏。
+    const showError = Boolean(syncError) && !paused;
     const li = el('li', {
-      className: syncError ? 'zfui-backend-item zfui-backend-item-error' : 'zfui-backend-item',
-      title: syncError ? `未建立同步对：${syncError.message}` : undefined,
+      className: [
+        'zfui-backend-item',
+        showError ? 'zfui-backend-item-error' : '',
+        paused ? 'zfui-backend-item-paused' : '',
+      ].filter(Boolean).join(' '),
+      title: showError ? `未建立同步对：${syncError!.message}` : undefined,
     });
     const info = el('div', {}, [
       el('span', { className: 'zfui-backend-name' }, id),
       el('span', { className: 'zfui-backend-type' }, label),
     ]);
-    if (syncError) {
+    if (paused) {
+      info.appendChild(el('span', {
+        className: 'zfui-badge zfui-badge-paused',
+        title: '只在本机暂停：不写描述符、不随同步传到其它设备',
+      }, '⏸ 已暂停（本机）'));
+    }
+    if (showError) {
       info.appendChild(el('span', { className: 'zfui-badge zfui-badge-error' }, '⚠ 未建立同步对'));
     }
     if (description) {
       info.appendChild(el('div', { style: 'font-size:11px;color:#9ca3af;margin-top:2px' }, description));
     }
-    if (syncError) {
+    if (showError) {
       info.appendChild(el('div', {
         className: 'zfui-backend-error-detail',
-        title: syncError.message,
-      }, `未建立同步对：${String(syncError.message).slice(0, 160)}`));
+        title: syncError!.message,
+      }, `未建立同步对：${String(syncError!.message).slice(0, 160)}`));
     }
     li.appendChild(info);
 
@@ -2410,13 +2481,24 @@ export class SyncGroupConfiguratorCore {
     });
     actions.appendChild(copyBtn);
 
-    if (onEdit) {
+    if (onEdit && !paused) {
       const editBtn = el('button', {
         className: 'zfui-btn zfui-btn-sm zfui-btn-secondary',
         title: '编辑后端参数（更换远端目标并重建同步对）',
       }, '编辑参数');
       on(editBtn, 'click', onEdit);
       actions.appendChild(editBtn);
+    }
+
+    if (onPause) {
+      const pauseBtn = el('button', {
+        className: 'zfui-btn zfui-btn-sm zfui-btn-secondary zfui-pause-btn',
+        title: paused
+          ? '恢复同步：立即做一次全量对账，把暂停期间的差异补齐'
+          : '暂停这个后端在本机的同步（不写描述符、不影响其它设备；随时可恢复）',
+      }, paused ? '▶ 恢复' : '⏸ 暂停');
+      on(pauseBtn, 'click', () => onPause(!paused));
+      actions.appendChild(pauseBtn);
     }
 
     if (removable) {

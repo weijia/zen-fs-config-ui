@@ -63,6 +63,10 @@ export const STYLES = `
 }
 .zfui-badge-primary { background: #d1fae5; color: #065f46; }
 .zfui-badge-error { background: #fee2e2; color: #991b1b; margin-left: 8px; }
+.zfui-badge-paused { background: #fef3c7; color: #92400e; margin-left: 8px; }
+/* 暂停：不是错误，但也不在同步，压暗一档表示「停着」。 */
+.zfui-backend-item-paused { opacity: .72; border-left: 3px solid #f59e0b; background: #fffbeb; }
+.zfui-backend-item-paused:hover { opacity: 1; }
 
 .zfui-empty {
   text-align: center; color: #9ca3af; font-size: 13px;
