@@ -30,6 +30,69 @@ import {
   type PurgeLocalSyncConfigResult,
 } from 'zen-fs-config';
 import type { BackendInfo } from '../types.js';
+import {
+  createLocalStorageMarker,
+  driveInIdle,
+  type IdleMigrationCursorLike,
+  type IdleMigrationRun,
+} from './idle-migration.js';
+
+/** 迁移分片预算：一片 25 ms，足够走完几个目录又不至于掉帧。 */
+const VERSION_MIGRATION_IDLE_BUDGET_MS = 25;
+
+/**
+ * 两片之间隔 250 ms。游标的预算按「目录条目」切（一条一条推进），
+ * 所以一片顶多几十毫秒；冷却只是让它别把提交通道连着占满。
+ */
+const VERSION_MIGRATION_IDLE_COOLDOWN_MS = 250;
+
+/** 等宿主发话再跑的侧车迁移游标（最新一次连接覆盖前一次）。 */
+let pendingVersionMigration: IdleMigrationCursorLike | null = null;
+
+/** 只依赖 `createVersionMigrationCursor` 的结构类型，避免 UI 包硬绑库版本。 */
+interface CursorSource {
+  createVersionMigrationCursor?: (marker?: unknown) => IdleMigrationCursorLike;
+}
+
+/**
+ * 把一个「连接时没跑迁移」（`migrateVersionSidecars: false`）的 repo 的迁移
+ * 游标登记进来，等宿主喊 `startDeferredVersionMigration()` 再分片跑。
+ *
+ * 返回 `false` 表示这版库还没有游标接口（或 repo 已关闭），调用方照常工作。
+ */
+export function scheduleVersionMigration(repo: unknown, opts: { appId: string }): boolean {
+  const source = repo as CursorSource | null;
+  if (!source || typeof source.createVersionMigrationCursor !== 'function') return false;
+  try {
+    pendingVersionMigration = source.createVersionMigrationCursor(
+      createLocalStorageMarker(opts.appId),
+    );
+    return true;
+  } catch (err) {
+    console.warn('[zen-fs-config-ui] cannot register version sidecar migration:', err);
+    return false;
+  }
+}
+
+/**
+ * 首屏画完之后，由宿主调用：把挂起的旧命名侧车迁移摊到空闲时间上跑。
+ * 返回 `null` 表示这次没有待跑的东西（标记命中，或没连过库）。
+ */
+export function startDeferredVersionMigration(
+  opts: { budgetMs?: number; cooldownMs?: number } = {},
+): IdleMigrationRun | null {
+  const cursor = pendingVersionMigration;
+  if (!cursor) return null;
+  pendingVersionMigration = null;
+  const run = driveInIdle(cursor, {
+    budgetMs: opts.budgetMs ?? VERSION_MIGRATION_IDLE_BUDGET_MS,
+    cooldownMs: opts.cooldownMs ?? VERSION_MIGRATION_IDLE_COOLDOWN_MS,
+  });
+  run.done.catch((err) => {
+    console.warn('[zen-fs-config-ui] legacy version sidecar migration failed:', err);
+  });
+  return run;
+}
 
 export interface ApiBackendDescriptor {
   id: string;
@@ -69,6 +132,14 @@ export async function connectGroup(
   const options: Record<string, unknown> = { backendInfo, nodeId };
   if (opts?.initGroupType) options.groupType = opts.initGroupType;
   if (opts?.deferReplicaSetup) options.deferReplicaSetup = true;
+  // 旧命名 `.x.version` 侧车迁移是一次性改名，但它要逐目录遍历本地整棵树，
+  // 而本地 StoreFS 的每次 stat 都是 readwrite 事务 —— 在首屏窗口里跑会挤占
+  // 同一条提交通道。这里只把游标交给「待跑队列」，由宿主在首屏画完之后
+  // 调 `startDeferredVersionMigration()` 分片推进。
+  options.versionMigrationMarker = createLocalStorageMarker(appId);
+  options.scheduleVersionMigration = (cursor: IdleMigrationCursorLike) => {
+    pendingVersionMigration = cursor;
+  };
   try {
     return await connect(appId, options as unknown as ConnectOptions);
   } catch (err) {

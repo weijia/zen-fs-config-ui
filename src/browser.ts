@@ -32,6 +32,8 @@ import {
   flushDataGroupBeforeRebuild,
   scheduleDataGroupStorageRebuild,
   runPendingDataGroupStorageRebuild,
+  scheduleVersionMigration,
+  startDeferredVersionMigration,
 } from './core/api.js';
 import './web-component/index.js';
 
@@ -161,4 +163,7 @@ export {
   flushDataGroupBeforeRebuild,
   scheduleDataGroupStorageRebuild,
   runPendingDataGroupStorageRebuild,
+  // 首屏画完后由宿主调用：把旧命名侧车迁移摊到空闲时间上跑
+  scheduleVersionMigration,
+  startDeferredVersionMigration,
 };

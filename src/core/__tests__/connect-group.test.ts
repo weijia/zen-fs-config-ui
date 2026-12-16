@@ -14,7 +14,7 @@ vi.mock('zen-fs-config', async (importOriginal) => {
   return { ...actual, connect: (...args: any[]) => connectMock(...args) };
 });
 
-import { connectGroup } from '../api.js';
+import { connectGroup, scheduleVersionMigration, startDeferredVersionMigration } from '../api.js';
 
 const backendInfo = { type: 'Gitee', options: { owner: 'weijia432', repo: 'configs' } } as any;
 
@@ -80,6 +80,64 @@ describe('connectGroup 的类型处理', () => {
     connectMock.mockResolvedValue({ groupType: 'config-sync' });
     await connectGroup('golf', backendInfo, 'node-1', { deferReplicaSetup: true });
     expect(connectMock.mock.calls[0][1]).toMatchObject({ deferReplicaSetup: true });
+  });
+
+  it('旧命名侧车迁移只登记游标：首屏窗口内一次 step 都不发', async () => {
+    connectMock.mockResolvedValue({ groupType: 'config-sync' });
+    await connectGroup('golf', backendInfo, 'node-1', { deferReplicaSetup: true });
+    const passed = connectMock.mock.calls[0][1] as Record<string, unknown>;
+    expect(typeof passed.scheduleVersionMigration).toBe('function');
+    expect(typeof passed.versionMigrationMarker).toBe('object');
+    const marker = passed.versionMigrationMarker as { isDone(): Promise<boolean> };
+    expect(typeof marker.isDone).toBe('function');
+
+    const step = vi.fn(async (_budgetMs?: number) => ({
+      done: true,
+      renamed: [],
+      deleted: [],
+      remoteDeleted: [],
+      failed: [],
+    }));
+    (passed.scheduleVersionMigration as (c: unknown) => void)({ step });
+    // 登记之后什么都不该发生：迁移等宿主喊「首屏好了」
+    await new Promise((r) => setTimeout(r, 260));
+    expect(step).toHaveBeenCalledTimes(0);
+
+    // 宿主发话后才分片推进，预算钉在 20–30 ms
+    startDeferredVersionMigration();
+    await new Promise((r) => setTimeout(r, 260));
+    expect(step).toHaveBeenCalledTimes(1);
+    const budget = step.mock.calls[0][0] as unknown as number;
+    expect(budget).toBeGreaterThanOrEqual(20);
+    expect(budget).toBeLessThanOrEqual(30);
+
+    // 第二次调用没有待跑游标，直接返回 null
+    expect(startDeferredVersionMigration()).toBeNull();
+  });
+
+  it('scheduleVersionMigration 用 repo 的游标接口登记，没有接口就说不支持', async () => {
+    const step = vi.fn(async (_budgetMs?: number) => ({
+      done: true,
+      renamed: [],
+      deleted: [],
+      remoteDeleted: [],
+      failed: [],
+    }));
+    const createVersionMigrationCursor = vi.fn(() => ({ step }));
+    const repo = { createVersionMigrationCursor };
+
+    expect(scheduleVersionMigration(repo, { appId: 'zip-browser' })).toBe(true);
+    expect(createVersionMigrationCursor).toHaveBeenCalledTimes(1);
+    // 登记了也只是挂着，不跑
+    await new Promise((r) => setTimeout(r, 60));
+    expect(step).toHaveBeenCalledTimes(0);
+
+    startDeferredVersionMigration();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(step).toHaveBeenCalledTimes(1);
+
+    // 老版本库没有这个接口：返回 false，不炸
+    expect(scheduleVersionMigration({}, { appId: 'zip-browser' })).toBe(false);
   });
 
   it('两信号原样返回给调用方', async () => {
