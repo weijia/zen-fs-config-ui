@@ -177,6 +177,57 @@ export function collectFailedBackends(
   return failed;
 }
 
+/** 库侧 `BackendSyncState.progress` 的形状（旧版本库里没有这个字段）。 */
+interface BackendProgressLike {
+  phase?: string;
+  done?: number;
+  total?: number;
+  detail?: string;
+  at?: number;
+}
+
+function describeBackendProgress(p: BackendProgressLike): string {
+  if (p.detail) return p.detail;
+  switch (p.phase) {
+    case 'cache':
+      return '读本地缓存';
+    case 'tree':
+      return '拉取远端树';
+    case 'preload': {
+      const done = p.done ?? 0;
+      const total = p.total ?? 0;
+      return total > 0 ? `预载内容 ${done}/${total}` : `预载内容 ${done}`;
+    }
+    default:
+      return '推进中';
+  }
+}
+
+/** 超过这个时长没刷新的进度不再显示（这一段已经结束或已停摆）。 */
+const PROGRESS_STALE_MS = 30_000;
+
+/**
+ * 把各后端最近一次建实例进展汇成一行文案：「Gitee 预载内容 318/532」。
+ *
+ * 判死口径在库里（连续 1 分钟没有进展才失败），这里只负责把「还在动」这件事
+ * 显示出来 —— 手机上一个要预载几百个文件的仓库跑几分钟是正常的。
+ */
+export function formatBackendProgress(
+  states: Map<string, BackendSyncState> | undefined,
+): string | undefined {
+  if (!states) return undefined;
+  let best: { backendId: string; text: string; at: number } | undefined;
+  for (const state of states.values()) {
+    const p = (state as BackendSyncState & { progress?: BackendProgressLike }).progress;
+    if (!p || typeof p.at !== 'number') continue;
+    if (best && p.at <= best.at) continue;
+    best = { backendId: state.backendId, text: describeBackendProgress(p), at: p.at };
+  }
+  if (!best) return undefined;
+  if (Date.now() - best.at > PROGRESS_STALE_MS) return undefined;
+  return `${best.backendId} ${best.text}`;
+}
+
 export interface GroupStatusSnapshot {
   statuses: Map<string, SyncPairStatus>;
   failed: FailedBackend[];
@@ -184,6 +235,12 @@ export interface GroupStatusSnapshot {
   pending?: boolean;
   /** 建对结束后的结果摘要（就绪/跳过/失败计数，或后台异常）。 */
   replicaNote?: string;
+  /**
+   * 建实例期间的最近一次进展，例如「Gitee 预载 318/532」。
+   *
+   * 有进度说明远端**还在推进**（手机冷缓存下载整仓库要几分钟），不要显示成卡住。
+   */
+  progressNote?: string;
 }
 
 /** `connect()` 结果里 defer 模式的副本就绪回执（库侧类型：ReplicaSetupSummary）。 */
@@ -1628,14 +1685,16 @@ export class SyncGroupConfiguratorCore {
       // (local primary ↔ each config backend).
       read: () => {
         if (!this.repo) return null;
+        const states = this.readConfigBackendStates();
         return {
           statuses: this.repo.getSyncStatuses(),
-          failed: collectFailedBackends(this.readConfigBackendStates()),
+          failed: collectFailedBackends(states),
           pending: this.replicasPending,
           replicaNote: this.replicasPending ? undefined : formatReplicaSetupNote(
             this.replicaSummary,
             this.replicaError,
           ),
+          progressNote: formatBackendProgress(states),
         };
       },
       readStates: () => this.readConfigBackendStates(),
@@ -1665,10 +1724,12 @@ export class SyncGroupConfiguratorCore {
         read: () => {
           const group = live();
           if (!group) return null;
+          const states = group.getBackendSyncStates();
           return {
             statuses: group.getSyncStatuses(),
-            failed: collectFailedBackends(group.getBackendSyncStates()),
+            failed: collectFailedBackends(states),
             pending: this.pendingDataGroups.has(dg.id),
+            progressNote: formatBackendProgress(states),
           };
         },
         readStates: () => live()?.getBackendSyncStates(),
@@ -1713,13 +1774,16 @@ export class SyncGroupConfiguratorCore {
       backends: this.dataBackends,
       // Standalone data-sync mode keeps its read-only local primary row.
       showLocalPrimary: true,
-      read: () => (group
-        ? {
-            statuses: group.getSyncStatuses(),
-            failed: collectFailedBackends(group.getBackendSyncStates()),
-            pending: this.pendingDataGroups.has(group.groupId),
-          }
-        : null),
+      read: () => {
+        if (!group) return null;
+        const states = group.getBackendSyncStates();
+        return {
+          statuses: group.getSyncStatuses(),
+          failed: collectFailedBackends(states),
+          pending: this.pendingDataGroups.has(group.groupId),
+          progressNote: formatBackendProgress(states),
+        };
+      },
       readStates: () => group?.getBackendSyncStates(),
       readConflicts: () => getBackendConflicts(group ?? null),
       readHandle: () => group ?? null,
@@ -2336,9 +2400,15 @@ export class SyncGroupConfiguratorCore {
       }
       if (snapshot.pending) {
         // 信号①已到、信号②未到：明确说明「本地可用、远端在校验」。
-        ref.textEl.textContent = '远端校验中 · connect 已返回，副本尚未建对';
+        // 有进展就把它显示出来 —— 手机冷缓存要预载整仓库内容，慢不等于坏。
+        const progress = snapshot.progressNote;
+        ref.textEl.textContent = progress
+          ? `远端校验中 · ${progress}`
+          : '远端校验中 · connect 已返回，副本尚未建对';
         ref.textEl.parentElement?.classList.remove('err');
-        ref.detailEl.textContent = '本地配置可正常读写；后台完成远端身份校验后再建同步对。';
+        ref.detailEl.textContent = progress
+          ? '本地配置可正常读写；远端仍在推进，连续 1 分钟没有进展才算失败。'
+          : '本地配置可正常读写；后台完成远端身份校验后再建同步对。';
         continue;
       }
       const { text, error } = formatSyncStatuses(snapshot.statuses);
@@ -2353,6 +2423,7 @@ export class SyncGroupConfiguratorCore {
       ref.textEl.textContent = text + formatBackendFailureSummary(failed);
       const detailParts: string[] = [];
       if (snapshot.replicaNote) detailParts.push(snapshot.replicaNote);
+      if (snapshot.progressNote) detailParts.push(`进行中：${snapshot.progressNote}`);
       if (failed.length > 0) detailParts.push(formatBackendFailureDetail(failed));
       if (error) detailParts.push(`最后错误 ${fmtClock(error.timestamp)} · ${String(error.message).slice(0, 120)}`);
       ref.detailEl.textContent = detailParts.join('\n');
