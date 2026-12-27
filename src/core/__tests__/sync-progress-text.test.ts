@@ -7,9 +7,16 @@
  *  3. 收尾阶段（钩子）切换文案但不回退数字。
  */
 import { describe, it, expect } from 'vitest';
-import { formatSyncStatuses, formatBackendSyncProgress, shortenPath } from '../configurator';
+import {
+  formatSyncStatuses,
+  formatBackendSyncProgress,
+  formatFirstSyncBadge,
+  formatBackendProgress,
+  collectFirstSyncFailures,
+  shortenPath,
+} from '../configurator';
 import { SyncPairState } from 'zen-fs-sync';
-import type { SyncPairStatus } from 'zen-fs-config';
+import type { BackendSyncState, SyncPairStatus } from 'zen-fs-config';
 
 function status(over: Partial<SyncPairStatus> = {}): SyncPairStatus {
   return {
@@ -101,5 +108,78 @@ describe('shortenPath', () => {
     const long = shortenPath('a/very-long-directory-name/another-long-one/file.json', 20);
     expect(long.startsWith('…')).toBe(true);
     expect(long.length).toBe(20);
+  });
+});
+
+/**
+ * 首轮同步（元数据落地）在 addBackend 返回之后才跑完，UI 必须能说清
+ * 「它还在跑」「它失败了」——但 done 是常态，不该长期占个徽标。
+ */
+describe('formatFirstSyncBadge', () => {
+  it('没有 firstSync（旧版库）时不出徽标', () => {
+    expect(formatFirstSyncBadge(undefined)).toBeNull();
+    expect(formatFirstSyncBadge(null, { processed: 3 })).toBeNull();
+  });
+
+  it('done 不占位', () => {
+    expect(formatFirstSyncBadge({ state: 'done' })).toBeNull();
+  });
+
+  it('pending 且已有逐条目进度时显示 N/M', () => {
+    expect(formatFirstSyncBadge({ state: 'pending' }, { processed: 128, total: 1200, phase: 'apply' }))
+      .toMatchObject({ kind: 'syncing', text: '⟳ 128/1200 文件' });
+  });
+
+  it('pending 但还没进度时只说「首轮同步中」，不编数字', () => {
+    const badge = formatFirstSyncBadge({ state: 'pending' });
+    expect(badge?.kind).toBe('syncing');
+    expect(badge?.text).toBe('⏳ 首轮同步中');
+    expect(badge?.text).not.toMatch(/\d/);
+  });
+
+  it('error 时给出失败徽标，并说明同步对还在', () => {
+    const badge = formatFirstSyncBadge({ state: 'error', message: '远端拒绝读取' });
+    expect(badge?.kind).toBe('error');
+    expect(badge?.text).toContain('首轮同步失败');
+    expect(badge?.title).toContain('远端拒绝读取');
+    expect(badge?.title).toContain('照常轮询');
+  });
+});
+
+function backendState(over: Partial<BackendSyncState> & Record<string, unknown> = {}): BackendSyncState {
+  return { backendId: 'b1', pairId: 'p1', ...over } as BackendSyncState;
+}
+
+describe('formatBackendProgress · 首轮同步也算「进行中」', () => {
+  it('有 syncProgress 时按首轮同步口径报 N/M', () => {
+    const text = formatBackendProgress(new Map([
+      ['b1', backendState({ syncProgress: { processed: 128, total: 1200, phase: 'apply', at: Date.now() } } as never)],
+    ]));
+    expect(text).toBe('b1 首轮同步 · ⟳ 128/1200 文件');
+  });
+
+  it('只有 pending、还没有条目进度时报已等待时长', () => {
+    const text = formatBackendProgress(new Map([
+      ['b1', backendState({ firstSync: { state: 'pending', startedAt: Date.now() - 7_000 } } as never)],
+    ]));
+    expect(text).toContain('b1 首轮同步中');
+    expect(text).toMatch(/已 \d+s/);
+  });
+
+  it('首轮同步失败不算「进行中」', () => {
+    const text = formatBackendProgress(new Map([
+      ['b1', backendState({ firstSync: { state: 'error', message: 'x', startedAt: Date.now() } } as never)],
+    ]));
+    expect(text).toBeUndefined();
+    expect(collectFirstSyncFailures(new Map([
+      ['b1', backendState({ firstSync: { state: 'error', message: '远端拒绝读取' } } as never)],
+    ]))).toEqual([{ id: 'b1', message: '远端拒绝读取' }]);
+  });
+
+  it('太久没更新的进度不再显示（那一段已经结束或停摆）', () => {
+    const text = formatBackendProgress(new Map([
+      ['b1', backendState({ syncProgress: { processed: 5, total: 9, at: Date.now() - 120_000 } } as never)],
+    ]));
+    expect(text).toBeUndefined();
   });
 });

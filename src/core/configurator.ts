@@ -208,8 +208,63 @@ export function formatBackendSyncProgress(p: {
   return `⟳ 已处理 ${p.processed}`;
 }
 
-/** 长路径压成「…/末两级」，够认出在处理什么，又不把一行撑爆。 */
-export function shortenPath(path: string, max = 32): string {
+/** 首轮同步（元数据落地）的状态形状；旧版本库没有这个字段。 */
+interface FirstSyncLike {
+  state: 'pending' | 'done' | 'error';
+  startedAt?: number;
+  finishedAt?: number;
+  message?: string;
+}
+
+/**
+ * 首轮同步在单个后端行上的徽标。
+ *
+ * zen-fs-config ≥ 0.14 的 `addBackend()` 立刻返回，首轮同步在后台跑，所以
+ * 「刚加好后端」这段时间必须有个地方说明「它还在落地」，否则用户会以为没反应。
+ * `done` 不占位：那本来就是常态，不该长期挂个徽标。
+ */
+export function formatFirstSyncBadge(
+  firstSync?: FirstSyncLike | null,
+  syncProgress?: { processed: number; total?: number; phase?: string; currentPath?: string } | null,
+): { text: string; title: string; kind: 'syncing' | 'error' } | null {
+  if (!firstSync || firstSync.state === 'done') return null;
+  if (firstSync.state === 'error') {
+    return {
+      text: '⚠ 首轮同步失败',
+      title: `元数据没落地：${firstSync.message ?? '未知原因'}（同步对仍在，之后照常轮询）`,
+      kind: 'error',
+    };
+  }
+  if (syncProgress) {
+    return {
+      text: formatBackendSyncProgress(syncProgress),
+      title: syncProgress.currentPath ? `正在处理 ${syncProgress.currentPath}` : '这一轮正在同步的文件数',
+      kind: 'syncing',
+    };
+  }
+  return {
+    text: '⏳ 首轮同步中',
+    title: '首次同步在后台跑；组信息那行会显示最近进展',
+    kind: 'syncing',
+  };
+}
+
+/** 首轮同步失败的后端（后端本身还在，只是元数据没落地）。 */
+export function collectFirstSyncFailures(
+  states?: Map<string, BackendSyncState> | null,
+): FailedBackend[] {
+  if (!states) return [];
+  const failed: FailedBackend[] = [];
+  for (const state of states.values()) {
+    const fs = (state as BackendSyncState & { firstSync?: FirstSyncLike }).firstSync;
+    if (fs?.state === 'error') {
+      failed.push({ id: state.backendId, message: fs.message ?? '首轮同步失败' });
+    }
+  }
+  return failed;
+}
+
+/** 长路径压成「…/末两级」，够认出在处理什么，又不把一行撑爆。 */export function shortenPath(path: string, max = 32): string {
   if (!path) return '';
   const parts = path.split('/').filter(Boolean);
   const tail = parts.length > 2 ? parts.slice(-2).join('/') : parts.join('/');
@@ -258,6 +313,15 @@ interface BackendProgressLike {
   at?: number;
 }
 
+/** 库侧 `BackendSyncState.syncProgress` 的形状（zen-fs-sync ≥ 0.4.25 才有）。 */
+interface SyncProgressLike {
+  processed?: number;
+  total?: number;
+  phase?: string;
+  currentPath?: string;
+  at?: number;
+}
+
 function describeBackendProgress(p: BackendProgressLike): string {
   if (p.detail) return p.detail;
   switch (p.phase) {
@@ -288,16 +352,37 @@ export function formatBackendProgress(
   states: Map<string, BackendSyncState> | undefined,
 ): string | undefined {
   if (!states) return undefined;
-  let best: { backendId: string; text: string; at: number } | undefined;
+  const now = Date.now();
+  let best: { text: string; at: number } | undefined;
+  const consider = (at: number | undefined, text: string): void => {
+    if (typeof at !== 'number') return;
+    // 首轮同步失败不是「进行中」，由徽标和状态行明细单独说
+    if (now - at > PROGRESS_STALE_MS) return;
+    if (!best || at > best.at) best = { text, at };
+  };
   for (const state of states.values()) {
+    // ① 建实例阶段：读缓存 / 拉远端树 / 预载内容
     const p = (state as BackendSyncState & { progress?: BackendProgressLike }).progress;
-    if (!p || typeof p.at !== 'number') continue;
-    if (best && p.at <= best.at) continue;
-    best = { backendId: state.backendId, text: describeBackendProgress(p), at: p.at };
+    if (p) consider(p.at, `${state.backendId} ${describeBackendProgress(p)}`);
+    // ② 首轮同步阶段（zen-fs-config ≥ 0.14 在后台跑）：比对清单 / 逐条目 N/M
+    const sp = (state as BackendSyncState & { syncProgress?: SyncProgressLike }).syncProgress;
+    if (sp) {
+      consider(sp.at, `${state.backendId} 首轮同步 · ${formatBackendSyncProgress({
+        processed: sp.processed ?? 0,
+        total: sp.total,
+        phase: sp.phase,
+        currentPath: sp.currentPath,
+      })}`);
+    } else {
+      // ③ 连 syncProgress 都还没有的 pending：如实说「在跑、已经多久」
+      const fs = (state as BackendSyncState & { firstSync?: FirstSyncLike }).firstSync;
+      if (fs?.state === 'pending') {
+        const secs = Math.max(0, Math.round((now - (fs.startedAt ?? now)) / 1000));
+        consider(now, `${state.backendId} 首轮同步中 · 已 ${secs}s`);
+      }
+    }
   }
-  if (!best) return undefined;
-  if (Date.now() - best.at > PROGRESS_STALE_MS) return undefined;
-  return `${best.backendId} ${best.text}`;
+  return best?.text;
 }
 
 export interface GroupStatusSnapshot {
@@ -810,6 +895,13 @@ export class SyncGroupConfiguratorCore {
     const unsubscribe = subscribeGroupSyncEvents(group, (event) => {
       if (this.destroyed) return;
       this.emit('sync', event);
+      // `backend:ready` 是首轮同步的收尾信号（成功或失败都可能）：这时后端行的
+      // 「首轮同步中」徽标必须立刻换掉，所以重渲染一次；其余事件只刷状态行，
+      // 免得每个文件一条事件就整页重建。
+      if ((event as { type?: string }).type === 'backend:ready') {
+        this.render();
+        return;
+      }
       // 事件到达即刷新状态行，不必等 2 秒轮询。
       this.updateStatusRows();
     });
@@ -2056,6 +2148,7 @@ export class SyncGroupConfiguratorCore {
           b.paused === true,
           spec.onPauseBackend ? (next) => spec.onPauseBackend!(b.id, next) : undefined,
           states?.get(b.id)?.syncProgress,
+          (states?.get(b.id) as { firstSync?: FirstSyncLike } | undefined)?.firstSync,
         ));
       }
     }
@@ -2684,6 +2777,7 @@ export class SyncGroupConfiguratorCore {
     paused = false,
     onPause?: (paused: boolean) => void,
     syncProgress?: { processed: number; total?: number; phase?: string; currentPath?: string },
+    firstSync?: FirstSyncLike,
   ): HTMLElement {
     const meta = this.metadata.find(m => m.type === type);
     const label = meta ? `${meta.icon} ${meta.label}` : type;
@@ -2711,8 +2805,16 @@ export class SyncGroupConfiguratorCore {
     if (showError) {
       info.appendChild(el('span', { className: 'zfui-badge zfui-badge-error' }, '⚠ 未建立同步对'));
     }
-    // 同步进行中的后端：逐条目进度（zen-fs-sync ≥ 0.4.25 才有这个值）
-    if (syncProgress && !paused && !showError) {
+    // 首轮同步（元数据落地）：zen-fs-config ≥ 0.14 里它在 addBackend 返回之后
+    // 继续在后台跑，所以这里既要显示「还在同步」，也要显示「哪一轮失败了」。
+    const firstSyncBadge = paused || showError ? null : formatFirstSyncBadge(firstSync, syncProgress);
+    if (firstSyncBadge) {
+      info.appendChild(el('span', {
+        className: firstSyncBadge.kind === 'error' ? 'zfui-badge zfui-badge-error' : 'zfui-badge zfui-badge-syncing',
+        title: firstSyncBadge.title,
+      }, firstSyncBadge.text));
+    } else if (syncProgress && !paused && !showError) {
+      // 旧版库只有 syncProgress、没有 firstSync 时的兼容路径
       info.appendChild(el('span', {
         className: 'zfui-badge zfui-badge-syncing',
         title: syncProgress.currentPath
@@ -2728,6 +2830,13 @@ export class SyncGroupConfiguratorCore {
         className: 'zfui-backend-error-detail',
         title: syncError!.message,
       }, `未建立同步对：${String(syncError!.message).slice(0, 160)}`));
+    } else if (firstSync?.state === 'error') {
+      // 同步对还在（之后照常轮询），只是这一轮元数据没落地：单独说清，别混成「连不上」
+      info.appendChild(el('div', {
+        className: 'zfui-backend-error-detail',
+        style: 'color:#b45309',
+        title: firstSync.message ?? '首轮同步失败',
+      }, `首轮同步失败：${String(firstSync.message ?? '未知原因').slice(0, 160)}`));
     }
     li.appendChild(info);
 
