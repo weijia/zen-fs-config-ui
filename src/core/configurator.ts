@@ -101,7 +101,7 @@ function fmtClock(ts?: number): string {
  * sticky per-pair record (zen-fs-sync >= 0.4.17) and is not cleared by a
  * clean sync.
  */
-function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
+export function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
   text: string;
   error?: { message: string; timestamp: number };
 } {
@@ -109,6 +109,9 @@ function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
     return { text: '同步对 0 · 无可用远端后端（仅本地）' };
   }
   let syncing = false;
+  let syncingPairs = 0;
+  let bestProgress: { processed: number; total: number; phase?: string } | undefined;
+  let bestRatio = -1;
   let watching = 0;
   let lastCheck = 0;
   let totalSyncs = 0;
@@ -119,7 +122,19 @@ function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
   let conflicts = 0;
   let lastError: { message: string; timestamp: number } | undefined;
   for (const st of statuses.values()) {
-    if (String(st.state) === 'syncing') syncing = true;
+    if (String(st.state) === 'syncing') {
+      syncing = true;
+      syncingPairs += 1;
+      // 多个后端同时同步时取进度最靠后的那个：平均数会让数字来回跳。
+      const p = st.progress;
+      if (p && typeof p.processed === 'number' && typeof p.total === 'number' && p.total > 0) {
+        const ratio = p.processed / p.total;
+        if (ratio >= bestRatio) {
+          bestRatio = ratio;
+          bestProgress = { processed: p.processed, total: p.total, phase: p.phase };
+        }
+      }
+    }
     if (st.watching) watching += 1;
     if (st.lastCheckTime) lastCheck = Math.max(lastCheck, st.lastCheckTime);
     totalSyncs += st.totalSyncs || 0;
@@ -134,15 +149,37 @@ function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
     }
     if (st.lastError) lastError = st.lastError;
   }
+  // 同步态一行说清三件事：几个后端在跑、跑到第几个文件、有没有进度可报。
+  let syncState = syncing ? '同步中' : '空闲';
+  if (syncing) {
+    if (syncingPairs > 1) syncState += ` ${syncingPairs} 个后端`;
+    if (bestProgress) {
+      syncState += ` ${bestProgress.processed}/${bestProgress.total} 文件`;
+      if (bestProgress.phase === 'hook') syncState += '（收尾）';
+    }
+  }
   const text = [
     `同步对 ${statuses.size}（监听 ${watching}）`,
-    syncing ? '同步中' : '空闲',
+    syncState,
     `最近检查 ${fmtClock(lastCheck)}`,
     `累计 ${totalSyncs} 次`,
     `上轮 +${created} ~${updated} -${deleted} skip:${skipped}`,
     `冲突 ${conflicts}`,
   ].join(' · ');
   return { text, error: lastError };
+}
+
+/** 单个后端的同步进度徽标文案；拿不到总数时只报已处理数，不编百分比。 */
+export function formatBackendSyncProgress(p: {
+  processed: number;
+  total?: number;
+  phase?: string;
+  currentPath?: string;
+}): string {
+  if (typeof p.total === 'number' && p.total > 0) {
+    return `⟳ ${p.processed}/${p.total} 文件`;
+  }
+  return `⟳ 已处理 ${p.processed}`;
 }
 
 /** One backend that could not be connected, so it has no sync pair. */
@@ -1873,6 +1910,7 @@ export class SyncGroupConfiguratorCore {
           spec.onEditBackend ? () => spec.onEditBackend!(b) : undefined,
           b.paused === true,
           spec.onPauseBackend ? (next) => spec.onPauseBackend!(b.id, next) : undefined,
+          states?.get(b.id)?.syncProgress,
         ));
       }
     }
@@ -2479,6 +2517,7 @@ export class SyncGroupConfiguratorCore {
     onEdit?: () => void,
     paused = false,
     onPause?: (paused: boolean) => void,
+    syncProgress?: { processed: number; total?: number; phase?: string; currentPath?: string },
   ): HTMLElement {
     const meta = this.metadata.find(m => m.type === type);
     const label = meta ? `${meta.icon} ${meta.label}` : type;
@@ -2505,6 +2544,15 @@ export class SyncGroupConfiguratorCore {
     }
     if (showError) {
       info.appendChild(el('span', { className: 'zfui-badge zfui-badge-error' }, '⚠ 未建立同步对'));
+    }
+    // 同步进行中的后端：逐条目进度（zen-fs-sync ≥ 0.4.25 才有这个值）
+    if (syncProgress && !paused && !showError) {
+      info.appendChild(el('span', {
+        className: 'zfui-badge zfui-badge-syncing',
+        title: syncProgress.currentPath
+          ? `正在处理 ${syncProgress.currentPath}`
+          : '这一轮正在同步的文件数',
+      }, formatBackendSyncProgress(syncProgress)));
     }
     if (description) {
       info.appendChild(el('div', { style: 'font-size:11px;color:#9ca3af;margin-top:2px' }, description));
