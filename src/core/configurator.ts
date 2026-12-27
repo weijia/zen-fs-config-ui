@@ -14,7 +14,7 @@ import type {
   BackendConflictInfo,
   ConnectResult,
 } from 'zen-fs-config';
-import { localPrimaryType, dataGroupLocalStoreName } from 'zen-fs-config';
+import { localPrimaryType, dataGroupLocalStoreName, deleteDataGroupLocalStore } from 'zen-fs-config';
 import {
   LOCAL_PRIMARY_BADGE_TEXT,
   LOCAL_PRIMARY_BADGE_TITLE,
@@ -65,6 +65,7 @@ import {
   type LegacyAppDataGroupMatch,
 } from './api.js';
 import { validateGroupName, GROUP_NAME_MAX_LENGTH } from './group-name.js';
+import { describeLocalStoreDeletion, localStoreDeleteHintText } from './data-group-removal.js';
 import { el, on, clear } from './render.js';
 import { STYLES } from './styles.js';
 import { openBackendForm, type SubmitUi } from './views/backend-form.js';
@@ -459,7 +460,11 @@ interface GroupCardSpec {
   onEditBackend?: (backend: BackendDescriptor) => void;
   /** 暂停 / 恢复某个后端在**本机**的同步（第二个参数是目标状态）。 */
   onPauseBackend?: (backendId: string, paused: boolean) => void;
-  onRemoveGroup?: () => void;
+  /**
+   * 删除整组。`deleteLocalStore` 由卡片上的勾选项给出（默认 false）：
+   * 组描述符删掉后本机库会变成孤儿库，用户明确勾选时才连本机数据一起删。
+   */
+  onRemoveGroup?: (options: { deleteLocalStore: boolean }) => void;
   /** Config-specific block (e.g. legacy group migration) appended to the card. */
   configExtras?: () => HTMLElement | null;
 }
@@ -1554,14 +1559,38 @@ export class SyncGroupConfiguratorCore {
     }
   }
 
-  /** Delete an entire data-sync group (dispose instance + remove descriptor). */
-  private async handleRemoveDataGroup(groupId: string): Promise<void> {
+  /**
+   * Delete an entire data-sync group (dispose instance + remove descriptor),
+   * and — only when explicitly asked — also drop this machine's local store.
+   *
+   * 顺序：删组描述符 → dispose 本页该组实例 → 再删本机库。库先删会被同页连接
+   * 阻塞（deleteDatabase 一直挂起），所以必须等 dispose 完成。
+   */
+  private async handleRemoveDataGroup(
+    groupId: string,
+    options: { deleteLocalStore?: boolean } = {},
+  ): Promise<void> {
     try {
       if (!this.repo) return;
-      console.log('[zenfs-config-ui] remove data-group:', groupId);
+      console.log('[zenfs-config-ui] remove data-group:', groupId, options);
       await removeAppDataGroup(this.repo, groupId);
+      const instance = this.groupInstances.get(groupId);
       this.groupInstances.delete(groupId);
       this.groupUnavailable.delete(groupId);
+      if (instance) {
+        try {
+          await instance.dispose();
+        } catch (err) {
+          console.warn('[zenfs-config-ui] data-group dispose 失败（继续）:', err);
+        }
+      }
+      if (options.deleteLocalStore) {
+        const result = await deleteDataGroupLocalStore(this.props.appId, groupId);
+        console.log('[zenfs-config-ui] delete local store:', result);
+        const hint = describeLocalStoreDeletion(result);
+        this.error = null;
+        if (hint) window.alert(hint);
+      }
       await this.loadDataGroups();
       this.render();
     } catch (err) {
@@ -2034,7 +2063,7 @@ export class SyncGroupConfiguratorCore {
         onRemoveBackend: (id) => { void this.handleRemoveDataGroupBackend(dg.id, id); },
         onEditBackend: (b) => this.openBackendParamEditor('data', dg.id, b),
         onPauseBackend: (id, paused) => { void this.handlePauseDataGroupBackend(dg.id, id, paused); },
-        onRemoveGroup: () => { void this.handleRemoveDataGroup(dg.id); },
+        onRemoveGroup: (opts) => { void this.handleRemoveDataGroup(dg.id, opts); },
       }));
     }
 
@@ -2181,43 +2210,78 @@ export class SyncGroupConfiguratorCore {
     }
 
     const actions = el('div', { className: 'zfui-group-card-actions' });
+    let removeConfirm: HTMLElement | null = null;
     const addBtn = el('button', { className: 'zfui-btn zfui-btn-primary' }, '+ 添加后端');
     on(addBtn, 'click', () => spec.onAddBackend());
     actions.appendChild(addBtn);
 
     if (spec.onRemoveGroup) {
+      const storeName = localStoreNameFor(spec.kind, this.props.appId, spec.id);
       const removeGroupBtn = el('button', { className: 'zfui-btn zfui-btn-danger' }, '🗑 删除组');
-      let confirmingGroup = false;
-      on(removeGroupBtn, 'click', () => {
-        if (confirmingGroup) {
-          confirmingGroup = false;
-          removeGroupBtn.textContent = '🗑 删除组';
-          const ok = window.confirm(
-            [
-              `删除数据同步组「${spec.name ?? spec.id}」：`,
-              '',
-              '· 远端（Gitee / RemoteStorage 等）里的这份组登记会被删除，其它设备也会失去该组配置',
-              '· 组内后端的数据文件不会被搬运或删除',
-              '',
-              '只想清掉本页（当前浏览器）的配置，请用下方的「清除本页同步组配置」。',
-              '',
-              '确定继续？',
-            ].join('\n'),
-          );
-          if (!ok) return;
-          spec.onRemoveGroup!();
-        } else {
-          confirmingGroup = true;
-          removeGroupBtn.textContent = '确定?';
-          window.setTimeout(() => {
-            confirmingGroup = false;
-            removeGroupBtn.textContent = '🗑 删除组';
-          }, 3000);
-        }
+
+      // 内联确认条（替代 window.confirm）：确认文案和「同时删除本机库」都要
+      // 能同时看见——confirm 弹窗里塞不了勾选项，而这件事有不可逆后果。
+      const confirmBox = el('div', {
+        className: 'zfui-group-remove-confirm',
+        style: 'display:none;margin-top:8px;padding:10px 12px;border:1px solid #fecaca;'
+          + 'background:#fef2f2;border-radius:6px;font-size:12px;line-height:1.7;color:#7f1d1d;',
       });
+      confirmBox.appendChild(el('div', { style: 'font-weight:600;margin-bottom:4px;' },
+        `删除数据同步组「${spec.name ?? spec.id}」？`));
+      for (const line of [
+        '· 远端（Gitee / RemoteStorage 等）里的这份组登记会被删除，其它设备也会失去该组配置',
+        '· 组内后端的数据文件不会被搬运或删除',
+      ]) {
+        confirmBox.appendChild(el('div', {}, line));
+      }
+
+      const localWrap = el('label', {
+        style: 'display:flex;gap:6px;align-items:flex-start;margin:6px 0 8px;cursor:pointer;',
+      });
+      const localCb = el('input', { type: 'checkbox', style: 'margin-top:3px;' }) as HTMLInputElement;
+      localCb.checked = false; // 默认不勾：删本机数据不可逆
+      const localText = el('div', {}, localStoreDeleteHintText(storeName));
+      localWrap.appendChild(localCb);
+      localWrap.appendChild(localText);
+      confirmBox.appendChild(localWrap);
+
+      const btnRow = el('div', { style: 'display:flex;gap:8px;' });
+      const okBtn = el('button', { className: 'zfui-btn zfui-btn-danger' }, '确定删除');
+      const cancelBtn = el('button', { className: 'zfui-btn' }, '取消');
+      btnRow.appendChild(okBtn);
+      btnRow.appendChild(cancelBtn);
+      confirmBox.appendChild(btnRow);
+
+      const hideConfirm = () => {
+        confirmBox.setAttribute('style', 'display:none;margin-top:8px;padding:10px 12px;'
+          + 'border:1px solid #fecaca;background:#fef2f2;border-radius:6px;font-size:12px;'
+          + 'line-height:1.7;color:#7f1d1d;');
+        localCb.checked = false;
+        okBtn.removeAttribute('disabled');
+        okBtn.textContent = '确定删除';
+      };
+
+      on(removeGroupBtn, 'click', () => {
+        confirmBox.setAttribute('style', 'display:block;margin-top:8px;padding:10px 12px;'
+          + 'border:1px solid #fecaca;background:#fef2f2;border-radius:6px;font-size:12px;'
+          + 'line-height:1.7;color:#7f1d1d;');
+        removeGroupBtn.setAttribute('disabled', '');
+      });
+      on(cancelBtn, 'click', () => {
+        hideConfirm();
+        removeGroupBtn.removeAttribute('disabled');
+      });
+      on(okBtn, 'click', () => {
+        okBtn.setAttribute('disabled', '');
+        okBtn.textContent = '删除中…';
+        spec.onRemoveGroup!({ deleteLocalStore: localCb.checked });
+      });
+
       actions.appendChild(removeGroupBtn);
+      removeConfirm = confirmBox;
     }
     card.appendChild(actions);
+    if (removeConfirm) card.appendChild(removeConfirm);
 
     return card;
   }
