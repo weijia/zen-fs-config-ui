@@ -176,7 +176,8 @@ export function DataGroupChoiceList(props: DataGroupChoiceListProps): JSX.Elemen
       <div style={{ fontSize: 12, color: c.muted, lineHeight: 1.6 }}>
         共 {candidates.length} 个候选组
         {dataPath ? `，标「${labels.hasData}」= ${dataPath} 下已有文件` : ''}；{labels.summary}。
-        每组下方的 <span style={mono}>local-idb</span> 是本组内置的本地主存储，不参与远端同步。
+        每组下方的 <span style={mono}>local-idb</span> 是该组自己的本地库（数据就存在这里，每台设备各一份）；
+        组里加的远端后端都是它的副本。
       </div>
 
       {candidates.map((cand) => {
