@@ -13,6 +13,7 @@
  * `variant="light"`。容器可用 `className` / `style` 覆盖。
  */
 import type { CSSProperties } from 'react';
+import { LOCAL_PRIMARY_BADGE_TEXT } from '../core/local-primary-labels.js';
 
 /** 组件需要的最小候选字段（与 zen-fs-config 的 `DataGroupCandidate` 结构兼容）。 */
 export interface DataGroupChoiceItem {
@@ -67,7 +68,7 @@ const DEFAULT_LABELS = {
   hasData: '有数据',
   current: '当前',
   noRemoteBackend: '无远端后端',
-  localRow: '隐式 source · 不参与同步',
+  localRow: LOCAL_PRIMARY_BADGE_TEXT,
 };
 
 interface Palette {

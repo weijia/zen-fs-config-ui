@@ -15,6 +15,11 @@ import type {
   ConnectResult,
 } from 'zen-fs-config';
 import { localPrimaryType, dataGroupLocalStoreName } from 'zen-fs-config';
+import {
+  LOCAL_PRIMARY_BADGE_TEXT,
+  LOCAL_PRIMARY_BADGE_TITLE,
+  LOCAL_PRIMARY_STORE_TITLE,
+} from './local-primary-labels.js';
 import type {
   CoreProps,
   GroupMode,
@@ -2776,7 +2781,11 @@ export class SyncGroupConfiguratorCore {
     const info = el('div', {}, [
       el('span', { className: 'zfui-backend-name' }, 'local-idb'),
       el('span', { className: 'zfui-backend-type' }, localPrimaryType()),
-      el('span', { className: 'zfui-badge zfui-badge-primary', style: 'margin-left:8px' }, '隐式 source · 不参与同步'),
+      el('span', {
+        className: 'zfui-badge zfui-badge-primary',
+        style: 'margin-left:8px',
+        title: LOCAL_PRIMARY_BADGE_TITLE,
+      }, LOCAL_PRIMARY_BADGE_TEXT),
     ]);
     if (storeName) {
       // 每个组都有自己的本机库（浏览器里是 IndexedDB），名字按组隔离；写出来才能
@@ -2784,7 +2793,7 @@ export class SyncGroupConfiguratorCore {
       info.appendChild(el('div', {
         className: 'zfui-local-store',
         style: 'font-size:11px;color:#9ca3af;margin-top:2px',
-        title: '该组的内置本地主存储（组的 source / 离线缓存，不出现在组描述符里）',
+        title: LOCAL_PRIMARY_STORE_TITLE,
       }, `本机库 ${storeName}`));
     }
     li.appendChild(info);
