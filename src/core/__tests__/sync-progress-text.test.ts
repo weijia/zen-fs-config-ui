@@ -7,7 +7,7 @@
  *  3. 收尾阶段（钩子）切换文案但不回退数字。
  */
 import { describe, it, expect } from 'vitest';
-import { formatSyncStatuses, formatBackendSyncProgress } from '../configurator';
+import { formatSyncStatuses, formatBackendSyncProgress, shortenPath } from '../configurator';
 import { SyncPairState } from 'zen-fs-sync';
 import type { SyncPairStatus } from 'zen-fs-config';
 
@@ -61,6 +61,22 @@ describe('formatSyncStatuses · 进度', () => {
     expect(text).toContain('空闲');
     expect(text).not.toContain('文件');
   });
+
+  it('比对清单（detect）阶段说清是什么阶段，不显示 0/0', () => {
+    const { text } = formatSyncStatuses(new Map([
+      ['p1', status({ progress: { phase: 'detect', processed: 0 } })],
+    ]));
+    expect(text).toContain('比对两端清单');
+    expect(text).not.toMatch(/\d+\/\d+/);
+  });
+
+  it('首轮同步要说清正在处理哪个文件（长路径压成末两级）', () => {
+    const { text } = formatSyncStatuses(new Map([
+      ['p1', status({ progress: { phase: 'apply', processed: 9, total: 1200, currentPath: 'stocks/2026/12/000001.json' } })],
+    ]));
+    expect(text).toContain('9/1200 文件');
+    expect(text).toContain('现在处理 12/000001.json');
+  });
 });
 
 describe('formatBackendSyncProgress', () => {
@@ -70,5 +86,20 @@ describe('formatBackendSyncProgress', () => {
 
   it('没有总数时只报已处理数', () => {
     expect(formatBackendSyncProgress({ processed: 7 })).toBe('⟳ 已处理 7');
+  });
+
+  it('比对清单阶段不显示 0，收尾阶段单独标出', () => {
+    expect(formatBackendSyncProgress({ processed: 0, phase: 'detect' })).toBe('⟳ 比对清单');
+    expect(formatBackendSyncProgress({ processed: 40, total: 40, phase: 'hook' })).toBe('⟳ 收尾');
+  });
+});
+
+describe('shortenPath', () => {
+  it('保留末两级，太长才从前面截', () => {
+    expect(shortenPath('a/b/c/d.json')).toBe('c/d.json');
+    expect(shortenPath('x.json')).toBe('x.json');
+    const long = shortenPath('a/very-long-directory-name/another-long-one/file.json', 20);
+    expect(long.startsWith('…')).toBe(true);
+    expect(long.length).toBe(20);
   });
 });

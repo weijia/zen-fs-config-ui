@@ -63,7 +63,13 @@ import { validateGroupName, GROUP_NAME_MAX_LENGTH } from './group-name.js';
 import { el, on, clear } from './render.js';
 import { STYLES } from './styles.js';
 import { openBackendForm, type SubmitUi } from './views/backend-form.js';
-import { formatWaitLine, readWaitSnapshot, type WaitSnapshot } from './wait-progress.js';
+import {
+  PaceTracker,
+  formatPace,
+  formatWaitLine,
+  readWaitSnapshot,
+  type WaitSnapshot,
+} from './wait-progress.js';
 import { openInitConfirm } from './views/init-confirm.js';
 import { serializeBackend } from './config-string.js';
 import {
@@ -111,7 +117,7 @@ export function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
   }
   let syncing = false;
   let syncingPairs = 0;
-  let bestProgress: { processed: number; total: number; phase?: string } | undefined;
+  let bestProgress: { processed: number; total?: number; phase?: string; currentPath?: string } | undefined;
   let bestRatio = -1;
   let watching = 0;
   let lastCheck = 0;
@@ -128,11 +134,16 @@ export function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
       syncingPairs += 1;
       // 多个后端同时同步时取进度最靠后的那个：平均数会让数字来回跳。
       const p = st.progress;
-      if (p && typeof p.processed === 'number' && typeof p.total === 'number' && p.total > 0) {
-        const ratio = p.processed / p.total;
+      if (p && typeof p.processed === 'number') {
+        const ratio = typeof p.total === 'number' && p.total > 0 ? p.processed / p.total : -1;
         if (ratio >= bestRatio) {
           bestRatio = ratio;
-          bestProgress = { processed: p.processed, total: p.total, phase: p.phase };
+          bestProgress = {
+            processed: p.processed,
+            total: typeof p.total === 'number' ? p.total : undefined,
+            phase: p.phase,
+            currentPath: p.currentPath,
+          };
         }
       }
     }
@@ -150,13 +161,24 @@ export function formatSyncStatuses(statuses: Map<string, SyncPairStatus>): {
     }
     if (st.lastError) lastError = st.lastError;
   }
-  // 同步态一行说清三件事：几个后端在跑、跑到第几个文件、有没有进度可报。
+  // 同步态一行说清三件事：几个后端在跑、跑到第几个文件、正在处理哪个文件。
   let syncState = syncing ? '同步中' : '空闲';
   if (syncing) {
     if (syncingPairs > 1) syncState += ` ${syncingPairs} 个后端`;
     if (bestProgress) {
-      syncState += ` ${bestProgress.processed}/${bestProgress.total} 文件`;
-      if (bestProgress.phase === 'hook') syncState += '（收尾）';
+      const total = bestProgress.total;
+      if (bestProgress.phase === 'detect') {
+        // 走树比清单时库侧不按条目发事件，这里如实说，不显示 0/0。
+        syncState += ' 比对两端清单';
+      } else if (typeof total === 'number' && total > 0) {
+        syncState += ` ${bestProgress.processed}/${total} 文件`;
+        if (bestProgress.phase === 'hook') syncState += '（收尾）';
+      } else {
+        syncState += ` 已处理 ${bestProgress.processed} 个条目`;
+      }
+      if (bestProgress.currentPath) {
+        syncState += `（现在处理 ${shortenPath(bestProgress.currentPath)}）`;
+      }
     }
   }
   const text = [
@@ -177,10 +199,22 @@ export function formatBackendSyncProgress(p: {
   phase?: string;
   currentPath?: string;
 }): string {
+  // detect 阶段库侧不按条目发事件（processed 恒为 0），报 0/0 只会像卡住。
+  if (p.phase === 'detect') return '⟳ 比对清单';
+  if (p.phase === 'hook') return '⟳ 收尾';
   if (typeof p.total === 'number' && p.total > 0) {
     return `⟳ ${p.processed}/${p.total} 文件`;
   }
   return `⟳ 已处理 ${p.processed}`;
+}
+
+/** 长路径压成「…/末两级」，够认出在处理什么，又不把一行撑爆。 */
+export function shortenPath(path: string, max = 32): string {
+  if (!path) return '';
+  const parts = path.split('/').filter(Boolean);
+  const tail = parts.length > 2 ? parts.slice(-2).join('/') : parts.join('/');
+  const shown = tail || path;
+  return shown.length > max ? `…${shown.slice(-(max - 1))}` : shown;
 }
 
 /** One backend that could not be connected, so it has no sync pair. */
@@ -810,18 +844,27 @@ export class SyncGroupConfiguratorCore {
   }): () => void {
     const startedAt = Date.now();
     let snap: WaitSnapshot | null = null;
+    // 首轮同步可能跑上千秒：除了「跑到第几个文件」，还要让人看见它每秒在动。
+    const pace = new PaceTracker();
     const tick = (): void => {
-      const elapsed = Date.now() - startedAt;
+      const now = Date.now();
+      const elapsed = now - startedAt;
       if (opts.states && opts.backendId) {
         try {
-          const next = readWaitSnapshot(opts.states(), opts.backendId, Date.now());
+          const next = readWaitSnapshot(opts.states(), opts.backendId, now);
           if (next) snap = next;
         } catch {
           /* 组在切换中被销毁：保留上一帧 */
         }
       }
+      if (snap?.stage === 'pairing' && typeof snap.done === 'number' && !snap.quietPhase) {
+        pace.push(snap.done, now);
+      }
       if (snap) {
-        opts.ui.setHint(formatWaitLine(snap, elapsed));
+        const paceText = snap.stage === 'pairing'
+          ? formatPace(pace.perSecond(), pace.etaMs(snap.done ?? 0, snap.total))
+          : '';
+        opts.ui.setHint(formatWaitLine(snap, elapsed, paceText));
       } else if (opts.fallback) {
         opts.ui.setHint(opts.fallback(elapsed));
       } else {
