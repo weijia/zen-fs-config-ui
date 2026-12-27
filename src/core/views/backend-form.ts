@@ -80,8 +80,18 @@ interface BackendFormOptions {
   /** Require an explicit checkbox before submitting (destructive edits). */
   confirm?: { label: string };
   submitLabel?: string;
-  onSubmit: (result: BackendFormResult) => Promise<void> | void;
+  /**
+   * 提交回调。第二个参数让调用方在**长时间等待**期间把真实进展写回表单
+   * （建实例可能几十秒：拉远端树 / 预载 12/340），而不是只让按钮转圈。
+   */
+  onSubmit: (result: BackendFormResult, ui: SubmitUi) => Promise<void> | void;
   onCancel: () => void;
+}
+
+/** 表单提交期间的反馈通道（只影响提示行，不重绘整张表单）。 */
+export interface SubmitUi {
+  /** 提示行文案；传 null 清空。 */
+  setHint(text: string | null): void;
 }
 
 /**
@@ -124,6 +134,8 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
     importError: '',
     submitError: '',
     confirmChecked: false,
+    /** 提交期间的进展提示（渲染在按钮下方；render() 清空 root 后靠它恢复）。 */
+    hint: '',
   };
 
   const initialMeta = metadataList.find((m) => m.type === type);
@@ -385,6 +397,28 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
     on(cancelBtn, 'click', () => close());
     actions.appendChild(cancelBtn);
     const submitBtn = el('button', { className: 'zfui-btn zfui-btn-primary' }, opts.submitLabel ?? '连接');
+    // 等待提示行：提交期间由调用方持续更新（真实阶段 + 已等待秒数）。
+    // 文案存在 state.hint 里，render() 重建表单时不会丢。
+    let hintEl: HTMLElement | null = null;
+    const hintNode = (): HTMLElement => {
+      if (!hintEl || !hintEl.isConnected) {
+        hintEl = el('div', { className: 'zfui-form-hint' });
+        root.appendChild(hintEl);
+        syncHint();
+      }
+      return hintEl;
+    };
+    const syncHint = (): void => {
+      if (!hintEl) return;
+      hintEl.textContent = state.hint;
+      hintEl.style.display = state.hint ? '' : 'none';
+    };
+    const setHint = (text: string | null): void => {
+      state.hint = text ?? '';
+      hintNode();
+      syncHint();
+    };
+    const baseLabel = opts.submitLabel ?? '连接';
     on(submitBtn, 'click', async () => {
       state.submitError = '';
       if (opts.confirm && !state.confirmChecked) {
@@ -400,7 +434,16 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
         return;
       }
       submitBtn.setAttribute('disabled', 'true');
-      submitBtn.textContent = editing ? '保存中...' : '连接中...';
+      cancelBtn.setAttribute('disabled', 'true');
+      const startedAt = Date.now();
+      const busyText = (): string => {
+        const s = Math.round((Date.now() - startedAt) / 1000);
+        const verb = editing ? '保存中' : '连接中';
+        return s >= 3 ? `${verb}… ${s}s` : `${verb}…`;
+      };
+      submitBtn.textContent = busyText();
+      // 秒表：让「过了多久」这件事自己走，不必等调用方喂。
+      const ticker = setInterval(() => { submitBtn.textContent = busyText(); }, 1000);
       const accountBackendId = state.accountBackendId.trim();
       const credentialMode = accountBackendId && state.referenceEnabled ? 'config' as const : undefined;
       try {
@@ -412,17 +455,22 @@ export function openBackendForm(opts: BackendFormOptions): HTMLElement | null {
           ...(accountBackendId ? { accountBackendId } : {}),
           ...(credentialMode ? { credentialMode } : {}),
           ...(state.readOnly ? { accessMode: 'ro' as const } : {}),
-        });
+        }, { setHint });
         close();
       } catch (err) {
         state.submitError = err instanceof Error ? err.message : String(err);
         submitBtn.removeAttribute('disabled');
-        submitBtn.textContent = opts.submitLabel ?? '连接';
+        cancelBtn.removeAttribute('disabled');
+        submitBtn.textContent = baseLabel;
+        setHint(null);
         render();
+      } finally {
+        clearInterval(ticker);
       }
     });
     actions.appendChild(submitBtn);
     root.appendChild(actions);
+    if (state.hint) hintNode();
   }
 
   function close(): void {

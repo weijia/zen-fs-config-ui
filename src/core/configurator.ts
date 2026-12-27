@@ -62,7 +62,8 @@ import {
 import { validateGroupName, GROUP_NAME_MAX_LENGTH } from './group-name.js';
 import { el, on, clear } from './render.js';
 import { STYLES } from './styles.js';
-import { openBackendForm } from './views/backend-form.js';
+import { openBackendForm, type SubmitUi } from './views/backend-form.js';
+import { formatWaitLine, readWaitSnapshot, type WaitSnapshot } from './wait-progress.js';
 import { openInitConfirm } from './views/init-confirm.js';
 import { serializeBackend } from './config-string.js';
 import {
@@ -791,6 +792,47 @@ export class SyncGroupConfiguratorCore {
     this.syncEventGroups = new WeakSet<object>();
   }
 
+  /**
+   * 建实例这类「可能几十秒」的等待里，把真实进展喂给表单提示行。
+   *
+   * 数据来源只有一处：该组自己的 `getBackendSyncStates()`（zen-fs-config 在拉远端树、
+   * 每下完一个文件时写 `progress`）。所以：
+   *  - 能读到 → 报阶段与 N/M（预载内容 12/340）；
+   *  - 读不到 → 只报「已等待 Ns」，不编阶段、不编百分比；
+   *  - 长时间没新进展 → 按库侧同一口径提示（60s 无进展才判失败），不提前说失败。
+   * 返回 stop()，调用方在 await 结束后必须调用。
+   */
+  private watchBackendCreation(opts: {
+    ui: SubmitUi;
+    backendId?: string;
+    states?: () => Map<string, BackendSyncState> | undefined;
+    fallback?: (elapsedMs: number) => string;
+  }): () => void {
+    const startedAt = Date.now();
+    let snap: WaitSnapshot | null = null;
+    const tick = (): void => {
+      const elapsed = Date.now() - startedAt;
+      if (opts.states && opts.backendId) {
+        try {
+          const next = readWaitSnapshot(opts.states(), opts.backendId, Date.now());
+          if (next) snap = next;
+        } catch {
+          /* 组在切换中被销毁：保留上一帧 */
+        }
+      }
+      if (snap) {
+        opts.ui.setHint(formatWaitLine(snap, elapsed));
+      } else if (opts.fallback) {
+        opts.ui.setHint(opts.fallback(elapsed));
+      } else {
+        opts.ui.setHint(formatWaitLine(null, elapsed));
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 500);
+    return () => clearInterval(timer);
+  }
+
   on<K extends CoreEventName>(name: K, listener: CoreEventListener<K>): void {
     if (!this.listeners.has(name)) this.listeners.set(name, new Set());
     this.listeners.get(name)!.add(listener as CoreEventListener);
@@ -1128,7 +1170,7 @@ export class SyncGroupConfiguratorCore {
       allowAccountReference: isDataGroup || isGroupBackend,
       allowReadOnlyMirror: isDataGroup || isGroupBackend,
       accountBackends: this.accountBackends,
-      onSubmit: async (result) => {
+      onSubmit: async (result, ui) => {
         const credential = result.accountBackendId
           ? {
               accountBackendId: result.accountBackendId,
@@ -1140,13 +1182,25 @@ export class SyncGroupConfiguratorCore {
             : {};
         if (isDataGroup) {
           if (!this.repo) return;
-          const created = await this.repo.createAppDataGroup(result.id, [{
-            id: result.id,
-            type: result.type,
-            options: result.options,
-            description: result.description,
-            ...credential,
-          }], { allowSharedRoot: true });
+          // 建组要顺带把后端实例建起来（拉远端树 / 预载）：这段时间组句柄还没有，
+          // 读不到 backendStates，只能如实报「已等待 Ns」，不编阶段。
+          const stop = this.watchBackendCreation({
+            ui,
+            fallback: (ms) => `正在创建数据同步组并连接后端 · 已等待 ${Math.round(ms / 1000)}s`,
+          });
+          const created = await (async () => {
+            try {
+              return await this.repo!.createAppDataGroup(result.id, [{
+                id: result.id,
+                type: result.type,
+                options: result.options,
+                description: result.description,
+                ...credential,
+              }], { allowSharedRoot: true });
+            } finally {
+              stop();
+            }
+          })();
           this.groupInstances.set(created.groupId, created);
           this.subscribeSyncEvents(created);
           await this.loadDataGroups();
@@ -1157,29 +1211,52 @@ export class SyncGroupConfiguratorCore {
           // through the live instance when we have one, and only fall back to
           // the descriptor when the group is not instantiated in this session.
           const live = this.groupInstances.get(this.formTargetDataGroup);
-          if (live) {
-            await (live as any).addBackend(
-              result.id,
-              result.type,
-              result.options,
-              result.description,
-              credential,
-            );
-          } else {
-            await addAppDataGroupBackend(
-              this.repo,
-              this.formTargetDataGroup,
-              result.id,
-              result.type,
-              result.options,
-              result.description,
-              credential,
-            );
+          const stop = this.watchBackendCreation({
+            ui,
+            backendId: result.id,
+            states: () => {
+              const g = this.groupInstances.get(this.formTargetDataGroup!) as
+                | { getBackendSyncStates?: () => Map<string, BackendSyncState> }
+                | undefined;
+              return g?.getBackendSyncStates?.();
+            },
+          });
+          try {
+            if (live) {
+              await (live as any).addBackend(
+                result.id,
+                result.type,
+                result.options,
+                result.description,
+                credential,
+              );
+            } else {
+              await addAppDataGroupBackend(
+                this.repo,
+                this.formTargetDataGroup,
+                result.id,
+                result.type,
+                result.options,
+                result.description,
+                credential,
+              );
+            }
+          } finally {
+            stop();
           }
           await this.loadDataGroups();
           this.emit('backend-added', { backendId: result.id, type: result.type, groupType: 'data-sync' });
         } else if (this.mode === 'config-sync' && this.repo) {
-          await addConfigBackend(this.repo, result.id, result.type, result.options, result.description);
+          const stop = this.watchBackendCreation({
+            ui,
+            backendId: result.id,
+            states: () => this.repo?.getBackendSyncStates?.(),
+          });
+          try {
+            await addConfigBackend(this.repo, result.id, result.type, result.options, result.description);
+          } finally {
+            stop();
+          }
           await this.loadConfigBackends();
           // Save BackendInfo if this is the first remote backend.
           if (this.configBackends.length === 1) {
@@ -1187,7 +1264,16 @@ export class SyncGroupConfiguratorCore {
           }
           this.emit('backend-added', { backendId: result.id, type: result.type, groupType: 'config-sync' });
         } else if (this.mode === 'data-sync' && this.dataGroup) {
-          await addDataBackend(this.dataGroup, result.id, result.type, result.options, result.description);
+          const stop = this.watchBackendCreation({
+            ui,
+            backendId: result.id,
+            states: () => this.dataGroup?.getBackendSyncStates?.(),
+          });
+          try {
+            await addDataBackend(this.dataGroup, result.id, result.type, result.options, result.description);
+          } finally {
+            stop();
+          }
           this.dataBackends = listDataBackends(this.dataGroup);
           // Save BackendInfo so we can reconnect after refresh.
           // The first remote backend added becomes the connection point.
@@ -1504,7 +1590,7 @@ export class SyncGroupConfiguratorCore {
         + (isData ? '选择「连接时引用账号」后，本后端不再保存 token/owner，改为每次连接时从配置同步组读取。' : ''),
       confirm: { label: '我已知晓：改参数会重建同步对，旧远端数据不会自动迁移' },
       submitLabel: '确认修改并重建同步对',
-      onSubmit: async (result) => {
+      onSubmit: async (result, ui) => {
         // Blank secret fields are omitted by the form, so merging keeps them.
         const merged: Record<string, unknown> = { ...oldOptions, ...result.options };
         let credential: {
@@ -1538,15 +1624,31 @@ export class SyncGroupConfiguratorCore {
         delete merged.credentialMode;
         delete merged.accessMode;
         const description = result.description || oldDescription;
-        await this.handleSaveBackendParams(
-          kind,
-          groupId,
-          backend.id,
-          backend.type,
-          merged,
-          description,
-          credential,
-        );
+        // 改参数 = 拆旧对 + 重新建实例：同样可能几十秒，进度取自该后端自己的
+        // backendStates（建实例阶段）；组句柄在就报阶段，不在就只报等待时长。
+        const stop = this.watchBackendCreation({
+          ui,
+          backendId: backend.id,
+          states: () => {
+            const g = (isData
+              ? (groupId ? this.groupInstances.get(groupId) : undefined) ?? this.dataGroup
+              : this.repo) as { getBackendSyncStates?: () => Map<string, BackendSyncState> } | null | undefined;
+            return g?.getBackendSyncStates?.();
+          },
+        });
+        try {
+          await this.handleSaveBackendParams(
+            kind,
+            groupId,
+            backend.id,
+            backend.type,
+            merged,
+            description,
+            credential,
+          );
+        } finally {
+          stop();
+        }
       },
       onCancel: () => { /* nothing to undo — cancel leaves everything as-is */ },
     });
@@ -1620,12 +1722,12 @@ export class SyncGroupConfiguratorCore {
       || this.configBackends.length > 0 || this.dataBackends.length > 0
       || this.dataGroups.length > 0;
     if (this.connecting && !hasAnyState) {
-      this.container.appendChild(el('div', { className: 'zfui-loading' }, '正在连接后端...'));
+      this.container.appendChild(this.buildLoadingView('正在连接后端'));
       return;
     }
 
     if (this.backgroundConnecting && this.mode === 'initial' && !hasAnyState) {
-      this.container.appendChild(el('div', { className: 'zfui-loading' }, '正在恢复后端连接...'));
+      this.container.appendChild(this.buildLoadingView('正在恢复后端连接'));
       return;
     }
 
@@ -2478,6 +2580,27 @@ export class SyncGroupConfiguratorCore {
       window.clearInterval(this.statusTimer);
       this.statusTimer = null;
     }
+  }
+
+  /**
+   * 整块面板的纯 loading：首次连上之前本来就没别的信息，至少把已等待时长摊开，
+   * 免得只有一个静止的文案让人以为卡死了。文案本身不编阶段（这时候也拿不到）。
+   */
+  private buildLoadingView(label: string): HTMLElement {
+    const node = el('div', { className: 'zfui-loading' });
+    const text = document.createTextNode(`${label}...`);
+    node.appendChild(text);
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      // 下一次 render 会 clear(container)：节点断连就自己停，避免叠定时器。
+      if (!node.isConnected) {
+        window.clearInterval(timer);
+        return;
+      }
+      const secs = Math.floor((Date.now() - startedAt) / 1000);
+      text.data = secs >= 3 ? `${label}... 已等待 ${secs}s` : `${label}...`;
+    }, 1000);
+    return node;
   }
 
   private buildErrorView(): HTMLElement {
