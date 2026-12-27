@@ -14,7 +14,7 @@ import type {
   BackendConflictInfo,
   ConnectResult,
 } from 'zen-fs-config';
-import { localPrimaryType } from 'zen-fs-config';
+import { localPrimaryType, dataGroupLocalStoreName } from 'zen-fs-config';
 import type {
   CoreProps,
   GroupMode,
@@ -262,6 +262,15 @@ export function collectFirstSyncFailures(
     }
   }
   return failed;
+}
+
+/** 一个组内置本地主存储的库名（浏览器里就是 IndexedDB 库名）。 */
+export function localStoreNameFor(kind: 'config' | 'data', appId: string, groupId: string): string {
+  // 配置组的库与数据组不同前缀；`default` 数据组沿用旧库名（没有 -<id> 后缀）——
+  // 这是迁移兼容，写错就会让人以为「本地数据丢了」。
+  return kind === 'config'
+    ? `zen-fs-config-config-${appId}`
+    : dataGroupLocalStoreName(appId, groupId || 'default');
 }
 
 /** 长路径压成「…/末两级」，够认出在处理什么，又不把一行撑爆。 */export function shortenPath(path: string, max = 32): string {
@@ -1993,6 +2002,9 @@ export class SyncGroupConfiguratorCore {
         // copy and can lag behind; the group's `.meta/backends/` wins whenever
         // the group is instantiated in this session.
         backends: instance ? listDataBackends(instance) : dg.backends,
+        // 数据组也自带隐式本地主存储（本机 IndexedDB）：它是组的 source，
+        // 不写出来就没法知道「没有任何远端后端时数据存在哪」。
+        showLocalPrimary: true,
         // Each data-group card reads its OWN live instance's status, so two
         // groups never share numbers (their sync engines are separate).
         read: () => {
@@ -2130,7 +2142,11 @@ export class SyncGroupConfiguratorCore {
 
     const states = spec.readStates?.();
     const list = el('ul', { className: 'zfui-backend-list' });
-    if (spec.showLocalPrimary) list.appendChild(this.buildLocalBackendItem());
+    if (spec.showLocalPrimary) {
+      list.appendChild(this.buildLocalBackendItem(
+        localStoreNameFor(isConfig ? 'config' : 'data', this.props.appId, spec.id),
+      ));
+    }
     if (spec.backends.length === 0) {
       list.appendChild(el('li', {
         className: 'zfui-backend-item',
@@ -2755,13 +2771,23 @@ export class SyncGroupConfiguratorCore {
 
   // ── Shared builders ──────────────────────────────────────────────────
 
-  private buildLocalBackendItem(): HTMLElement {
+  private buildLocalBackendItem(storeName?: string): HTMLElement {
     const li = el('li', { className: 'zfui-backend-item zfui-backend-item-primary' });
-    li.appendChild(el('div', {}, [
+    const info = el('div', {}, [
       el('span', { className: 'zfui-backend-name' }, 'local-idb'),
       el('span', { className: 'zfui-backend-type' }, localPrimaryType()),
       el('span', { className: 'zfui-badge zfui-badge-primary', style: 'margin-left:8px' }, '隐式 source · 不参与同步'),
-    ]));
+    ]);
+    if (storeName) {
+      // 每个组都有自己的本机库（浏览器里是 IndexedDB），名字按组隔离；写出来才能
+      // 判断「数据在哪个库」「清本页配置会清掉什么」。
+      info.appendChild(el('div', {
+        className: 'zfui-local-store',
+        style: 'font-size:11px;color:#9ca3af;margin-top:2px',
+        title: '该组的内置本地主存储（组的 source / 离线缓存，不出现在组描述符里）',
+      }, `本机库 ${storeName}`));
+    }
+    li.appendChild(info);
     return li;
   }
 
