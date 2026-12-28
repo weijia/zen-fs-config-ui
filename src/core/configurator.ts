@@ -19,6 +19,8 @@ import {
   LOCAL_PRIMARY_BADGE_TEXT,
   LOCAL_PRIMARY_BADGE_TITLE,
   LOCAL_PRIMARY_STORE_TITLE,
+  LOCAL_BACKEND_TYPES as LOCAL_PRIMARY_LOCAL_TYPES,
+  localPrimaryTypeLabel,
 } from './local-primary-labels.js';
 import type {
   CoreProps,
@@ -89,7 +91,11 @@ import {
 /** UI version — injected by tsup from package.json at build time. */
 declare const __APP_VERSION__: string;
 
-const LOCAL_BACKEND_TYPES = new Set(['IndexedDB', 'InMemory']);
+/**
+ * 「本地存储」类后端：某台设备上的数据本体/缓存，不能当副本加进组里。
+ * 集合定义放在 local-primary-labels（含 IndexedDBPath，见那里的注释）。
+ */
+const LOCAL_BACKEND_TYPES = LOCAL_PRIMARY_LOCAL_TYPES;
 
 const STORAGE_KEY = 'zenfs-config-ui:backend';
 
@@ -2844,7 +2850,7 @@ export class SyncGroupConfiguratorCore {
     const li = el('li', { className: 'zfui-backend-item zfui-backend-item-primary' });
     const info = el('div', {}, [
       el('span', { className: 'zfui-backend-name' }, 'local-idb'),
-      el('span', { className: 'zfui-backend-type' }, localPrimaryType()),
+      el('span', { className: 'zfui-backend-type' }, localPrimaryTypeLabel(localPrimaryType())),
       el('span', {
         className: 'zfui-badge zfui-badge-primary',
         style: 'margin-left:8px',
