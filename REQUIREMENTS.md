@@ -52,7 +52,20 @@ zen-fs-config 支持两种同步组类型：
   - 后端类型选择器（从已注册的后端类型中选择）
   - 根据后端类型动态生成的字段输入框（由 `BackendMetadata.fields` 定义）
 - 表单不包含组类型选择
+- **候选类型里不得出现本地存储类后端**（`IndexedDB`、`IndexedDBPath`、`InMemory`）：
+  它们是某台设备的数据本体/缓存，不能作为副本加入组（`isLocalBackendType()` 口径）
 - 提交后执行连接并检测组类型
+
+### 4.2.1 本地主后端（local-idb）的展示口径
+
+- **每组恰好一行**：配置组、每一个数据组各自显示自己的本地主后端行，
+  写着「数据本体 · 各设备各一份」与真实库名（`zen-fs-config-config-<appId>` /
+  `zen-fs-config-data-<appId>[-<groupId>]`，`default` 组沿用无后缀旧库名）。
+- **单一来源**：这一行只在组卡片里画。候选组列表（`DataGroupChoiceList`）不再重复画
+  本机库行——同一屏出现同库名两行会被误读成「多出来一个本地库」。
+- **布局要写清**：`IndexedDB` 与 `IndexedDBPath`（按路径存）是两个不同的浏览器库，
+  行内必须区分显示（`localPrimaryTypeLabel()`），不能都只写 `IndexedDB`。
+- 该行只读：不可删除、不进后端清单、不跨设备复制。
 
 ### 4.3 自动组类型检测
 

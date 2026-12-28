@@ -13,7 +13,6 @@
  * `variant="light"`。容器可用 `className` / `style` 覆盖。
  */
 import type { CSSProperties } from 'react';
-import { LOCAL_PRIMARY_BADGE_TEXT } from '../core/local-primary-labels.js';
 
 /** 组件需要的最小候选字段（与 zen-fs-config 的 `DataGroupCandidate` 结构兼容）。 */
 export interface DataGroupChoiceItem {
@@ -54,7 +53,6 @@ export interface DataGroupChoiceListProps {
     hasData: string;
     current: string;
     noRemoteBackend: string;
-    localRow: string;
   }>;
 }
 
@@ -68,7 +66,6 @@ const DEFAULT_LABELS = {
   hasData: '有数据',
   current: '当前',
   noRemoteBackend: '无远端后端',
-  localRow: LOCAL_PRIMARY_BADGE_TEXT,
 };
 
 interface Palette {
@@ -176,8 +173,8 @@ export function DataGroupChoiceList(props: DataGroupChoiceListProps): JSX.Elemen
       <div style={{ fontSize: 12, color: c.muted, lineHeight: 1.6 }}>
         共 {candidates.length} 个候选组
         {dataPath ? `，标「${labels.hasData}」= ${dataPath} 下已有文件` : ''}；{labels.summary}。
-        每组下方的 <span style={mono}>local-idb</span> 是该组自己的本地库（数据就存在这里，每台设备各一份）；
-        组里加的远端后端都是它的副本。
+        每个组自己的本机库（<span style={mono}>local-idb</span>，数据就存在那里）
+        写在下方对应组卡片的行里；这里只负责选组。
       </div>
 
       {candidates.map((cand) => {
@@ -268,40 +265,6 @@ export function DataGroupChoiceList(props: DataGroupChoiceListProps): JSX.Elemen
                 </span>
               ) : null}
             </button>
-
-            {/* 与「配置同步组」卡片里的 local-idb 行对齐：数据组同样有隐式本地主存储 */}
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                gap: '2px 8px',
-                borderTop: `1px solid ${c.border}`,
-                padding: '2px 8px',
-                fontSize: 11,
-                color: c.dim,
-              }}
-            >
-              <span style={{ ...mono, color: c.muted }}>local-idb</span>
-              <span>IndexedDB</span>
-              <span style={{ background: c.chipBg, borderRadius: 3, padding: '0 4px' }}>
-                {labels.localRow}
-              </span>
-              <span
-                title={cand.localStore}
-                style={{
-                  ...mono,
-                  color: c.dim,
-                  maxWidth: '60%',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {cand.localStore}
-              </span>
-              {active ? <span style={{ color: c.dataText }}>已挂载</span> : null}
-            </div>
           </div>
         );
       })}
