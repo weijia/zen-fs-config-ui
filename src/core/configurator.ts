@@ -36,11 +36,14 @@ import {
   getConfigBackends,
   addConfigBackend,
   removeConfigBackend,
+  retryConfigBackend,
+  supportsBackendRetry,
   setConfigBackendPaused,
   getDataGroups,
   getAppDataGroup,
   addDataBackend,
   removeDataBackend,
+  retryDataBackend,
   setDataBackendPaused,
   createDataGroup,
   removeAppDataGroupBackend,
@@ -466,6 +469,12 @@ interface GroupCardSpec {
   onEditBackend?: (backend: BackendDescriptor) => void;
   /** 暂停 / 恢复某个后端在**本机**的同步（第二个参数是目标状态）。 */
   onPauseBackend?: (backendId: string, paused: boolean) => void;
+  /**
+   * 给「有描述符、但没有同步对」的后端再推一次连接（库层 `retryBackend`）。
+   * 建对是一次性动作，失败后不会自己重试——按钮是那条唯一的恢复路径。
+   * 旧版库没这个能力时不传，卡片上也不显示按钮。
+   */
+  onRetryBackend?: (backendId: string) => void;
   /**
    * 删除整组。`deleteLocalStore` 由卡片上的勾选项给出（默认 false）：
    * 组描述符删掉后本机库会变成孤儿库，用户明确勾选时才连本机数据一起删。
@@ -1486,6 +1495,41 @@ export class SyncGroupConfiguratorCore {
   }
 
   /**
+   * 「⚠ 未建立同步对」→ 再推一次连接。
+   *
+   * 建对是一次性动作：Gitee 来一发 `Failed to fetch` 之后就什么都不再发生。
+   * 这里调库层的 `retryBackend`（旧版库没有 → 卡片上不出现这个按钮）：
+   * 已有同步对时它是空操作，描述符没了/本机暂停时会如实报错。
+   */
+  async handleRetryBackend(id: string, groupId?: string): Promise<void> {
+    try {
+      if (groupId) {
+        if (!this.repo) return;
+        // 重试要作用在活着的实例上：本页没加载这个组就现取一个。
+        let live = this.groupInstances.get(groupId);
+        if (!live) {
+          live = await getAppDataGroup(this.repo, groupId);
+          this.groupInstances.set(groupId, live);
+        }
+        await retryDataBackend(live, id);
+        await this.loadDataGroups();
+      } else if (this.mode === 'data-sync' && this.dataGroup) {
+        await retryDataBackend(this.dataGroup, id);
+        this.dataBackends = listDataBackends(this.dataGroup);
+      } else if (this.repo) {
+        await retryConfigBackend(this.repo, id);
+        await this.loadConfigBackends();
+      }
+      this.emit('backend-retried', { backendId: id });
+      this.render();
+    } catch (err) {
+      console.error('[zenfs-config-ui] retry backend FAILED:', id, err);
+      this.error = err instanceof Error ? err.message : String(err);
+      this.render();
+    }
+  }
+
+  /**
    * 暂停 / 恢复某个后端在**本机**的同步。
    *
    * 暂停是本地事实（`.meta/local/paused-backends.json`），恢复时库层会立即做
@@ -2027,6 +2071,9 @@ export class SyncGroupConfiguratorCore {
       onRemoveBackend: (id) => { void this.handleRemoveBackend(id); },
       onEditBackend: (b) => this.openBackendParamEditor('config', null, b),
       onPauseBackend: (id, paused) => { void this.handlePauseBackend(id, paused); },
+      onRetryBackend: supportsBackendRetry(this.repo)
+        ? (id) => { void this.handleRetryBackend(id); }
+        : undefined,
       configExtras: () => this.buildLegacyAppDataNotice(),
     }));
 
@@ -2069,6 +2116,9 @@ export class SyncGroupConfiguratorCore {
         onRemoveBackend: (id) => { void this.handleRemoveDataGroupBackend(dg.id, id); },
         onEditBackend: (b) => this.openBackendParamEditor('data', dg.id, b),
         onPauseBackend: (id, paused) => { void this.handlePauseDataGroupBackend(dg.id, id, paused); },
+        onRetryBackend: supportsBackendRetry(live())
+          ? (id) => { void this.handleRetryBackend(id, dg.id); }
+          : undefined,
         onRemoveGroup: (opts) => { void this.handleRemoveDataGroup(dg.id, opts); },
       }));
     }
@@ -2117,6 +2167,9 @@ export class SyncGroupConfiguratorCore {
       onRemoveBackend: (id) => { void this.handleRemoveBackend(id); },
       onEditBackend: (b) => this.openBackendParamEditor('data', group?.groupId ?? 'default', b),
       onPauseBackend: (id, paused) => { void this.handlePauseBackend(id, paused); },
+      onRetryBackend: supportsBackendRetry(group)
+        ? (id) => { void this.handleRetryBackend(id); }
+        : undefined,
     }));
     section.appendChild(list);
     section.appendChild(this.buildLocalResetBlock());
@@ -2205,6 +2258,8 @@ export class SyncGroupConfiguratorCore {
           spec.onPauseBackend ? (next) => spec.onPauseBackend!(b.id, next) : undefined,
           states?.get(b.id)?.syncProgress,
           (states?.get(b.id) as { firstSync?: FirstSyncLike } | undefined)?.firstSync,
+          spec.onRetryBackend ? () => spec.onRetryBackend!(b.id) : undefined,
+          Boolean(states?.get(b.id)?.pairId),
         ));
       }
     }
@@ -2883,19 +2938,25 @@ export class SyncGroupConfiguratorCore {
     onPause?: (paused: boolean) => void,
     syncProgress?: { processed: number; total?: number; phase?: string; currentPath?: string },
     firstSync?: FirstSyncLike,
+    onRetry?: () => void,
+    hasPair = false,
   ): HTMLElement {
     const meta = this.metadata.find(m => m.type === type);
     const label = meta ? `${meta.icon} ${meta.label}` : type;
 
     // 暂停中的后端不该显示成「错误」：它没在同步，但也没坏。
     const showError = Boolean(syncError) && !paused;
+    // 有 pair 还报 error = 某轮同步失败（下一轮照常跑），和「压根没建起同步对」
+    // 是两件事：后者才需要（也只能）重试一次连接。
+    const noPair = !hasPair;
+    const errorHeadline = noPair ? '未建立同步对' : '同步出错（同步对还在）';
     const li = el('li', {
       className: [
         'zfui-backend-item',
         showError ? 'zfui-backend-item-error' : '',
         paused ? 'zfui-backend-item-paused' : '',
       ].filter(Boolean).join(' '),
-      title: showError ? `未建立同步对：${syncError!.message}` : undefined,
+      title: showError ? `${errorHeadline}：${syncError!.message}` : undefined,
     });
     const info = el('div', {}, [
       el('span', { className: 'zfui-backend-name' }, id),
@@ -2908,7 +2969,7 @@ export class SyncGroupConfiguratorCore {
       }, '⏸ 已暂停（本机）'));
     }
     if (showError) {
-      info.appendChild(el('span', { className: 'zfui-badge zfui-badge-error' }, '⚠ 未建立同步对'));
+      info.appendChild(el('span', { className: 'zfui-badge zfui-badge-error' }, noPair ? '⚠ 未建立同步对' : '⚠ 同步出错'));
     }
     // 首轮同步（元数据落地）：zen-fs-config ≥ 0.14 里它在 addBackend 返回之后
     // 继续在后台跑，所以这里既要显示「还在同步」，也要显示「哪一轮失败了」。
@@ -2934,7 +2995,12 @@ export class SyncGroupConfiguratorCore {
       info.appendChild(el('div', {
         className: 'zfui-backend-error-detail',
         title: syncError!.message,
-      }, `未建立同步对：${String(syncError!.message).slice(0, 160)}`));
+      }, `${errorHeadline}：${String(syncError!.message).slice(0, 160)}`));
+      if (noPair && onRetry) {
+        info.appendChild(el('div', {
+          style: 'font-size:11px;color:#9ca3af;margin-top:2px',
+        }, '建对是一次性动作，失败后不会自动重试：点右侧「重试连接」再推一次。'));
+      }
     } else if (firstSync?.state === 'error') {
       // 同步对还在（之后照常轮询），只是这一轮元数据没落地：单独说清，别混成「连不上」
       info.appendChild(el('div', {
@@ -2946,6 +3012,20 @@ export class SyncGroupConfiguratorCore {
     li.appendChild(info);
 
     const actions = el('div', { className: 'zfui-backend-item-actions' });
+
+    // 「未建立同步对」的唯一恢复路径：库里没有自动重试，只有这个手动一推。
+    if (showError && noPair && onRetry) {
+      const retryBtn = el('button', {
+        className: 'zfui-btn zfui-btn-sm zfui-btn-primary zfui-retry-btn',
+        title: '重新连一次这个后端（网络好了以后点这里）',
+      }, '🔁 重试连接');
+      on(retryBtn, 'click', () => {
+        retryBtn.disabled = true;
+        retryBtn.textContent = '⏳ 重试中…';
+        onRetry();
+      });
+      actions.appendChild(retryBtn);
+    }
 
     const cfgStr = serializeBackend(type, id, options, description);
 

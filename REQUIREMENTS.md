@@ -118,6 +118,22 @@ zen-fs-config 支持两种同步组类型：
 - 表单验证：必填字段为空时提示
 - 后端 ID 冲突时提示
 
+### 4.7.1 「未建立同步对」的展示与手动重试
+
+建对（建实例 → 校验归属 → 建对 → 首同步 → watch）是一次性动作：中途失败（典型是
+Gitee 的 `Failed to fetch`）不会建出同步对，**也没有任何定时/自动重试**。因此：
+
+- 后端行按状态位 `backendStates[id]` 分两种错误文案，不得混用：
+  - **没有同步对**（`pairId` 为空）→ `⚠ 未建立同步对` + 原因；
+  - **同步对还在**（`pairId` 存在）→ `⚠ 同步出错`，说明这只是某一轮失败，下一轮照常跑。
+- 只有「没有同步对」这一种才显示 `🔁 重试连接`，并调库层 `retryBackend(id)`
+  （配置组、数据组同语义）。已有同步对时库层是空操作，画按钮等于骗人。
+- 按钮旁写清「建对是一次性动作，失败后不会自动重试：点重试再推一次」，不让用户
+  误以为后台正在自己重连。
+- 库层缺 `retryBackend`（旧版本）→ `supportsBackendRetry()` 为 false，**不显示按钮**；
+  真被调到则报「当前 zen-fs-config 版本不支持重试连接，请升级依赖后再试」。
+- 重试失败照常把新原因写回状态位，按钮留在原地可再点。
+
 ## 5. 非功能需求
 
 ### 5.1 使用方式
@@ -188,6 +204,7 @@ zen-fs-config 支持两种同步组类型：
 | `connected` | 成功连接后端并检测组类型后 | `{ groupType, backendId?, repo?, dataGroup?, backendInfo? }` |
 | `backend-added` | 后端添加成功 | `{ backendId, type, groupType }` |
 | `backend-removed` | 后端删除成功 | `{ backendId }` |
+| `backend-retried` | 点「重试连接」并成功建回同步对后 | `{ backendId }` |
 | `data-group-created` | 创建 data-sync 组后 | `{ groupId, dataGroup? }` |
 | `sync` | 每个同步对每轮同步结束 / 失败（含零变更轮） | `{ type, groupKind, groupId, backendId, pairId, timestamp, result?, error? }` |
 | `error` | 发生错误 | `{ message }` |

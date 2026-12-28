@@ -198,6 +198,26 @@ export async function removeConfigBackend(repo: IConfigRepo, id: string): Promis
 }
 
 /**
+ * 重新接一次某个「有描述符、但没建成同步对」的配置组后端。
+ *
+ * 建对是一次性动作：Gitee 之类来一发 `Failed to fetch`，pair 就不会被创建，
+ * 之后也不会自己再重试。这里给用户一个手动的一推。
+ * 旧版库没有该方法 → 明确报错，让用户升级（卡片上也会自动不显示按钮）。
+ */
+export async function retryConfigBackend(repo: IConfigRepo, id: string): Promise<void> {
+  const handle = repo as unknown as { retryBackend?: (id: string) => Promise<void> };
+  if (typeof handle.retryBackend !== 'function') {
+    throw new Error('当前 zen-fs-config 版本不支持重试连接，请升级依赖后再试');
+  }
+  await handle.retryBackend(id);
+}
+
+/** 当前库是否支持 `retryBackend`（旧版没有 → 卡片上不显示「重试连接」）。 */
+export function supportsBackendRetry(handle: unknown): boolean {
+  return typeof (handle as { retryBackend?: unknown } | null | undefined)?.retryBackend === 'function';
+}
+
+/**
  * 暂停 / 恢复某个配置组后端在**本机**的同步。
  *
  * 暂停只影响这台设备（`.meta/local/paused-backends.json`），不会跟着同步到
@@ -527,6 +547,18 @@ export async function addDataBackend(
  */
 export async function removeDataBackend(dataGroup: AppDataGroup, id: string): Promise<void> {
   await dataGroup.removeBackend(id);
+}
+
+/**
+ * 重新接一次某个数据组里「有描述符、但没建成同步对」的后端（语义同
+ * `retryConfigBackend`）。
+ */
+export async function retryDataBackend(dataGroup: AppDataGroup, id: string): Promise<void> {
+  const handle = dataGroup as unknown as { retryBackend?: (id: string) => Promise<void> };
+  if (typeof handle.retryBackend !== 'function') {
+    throw new Error('当前 zen-fs-config 版本不支持重试连接，请升级依赖后再试');
+  }
+  await handle.retryBackend(id);
 }
 
 /**
